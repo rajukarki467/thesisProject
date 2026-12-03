@@ -1,10 +1,81 @@
-# Configuration for MIT-BIH ECG Preprocessing and Federated Partitioning
-seed : 42
+
+# configs/preprocessing.yaml
+
+
+# ============================================================
+# ECG Preprocessing Config — MIT-BIH
+# ============================================================
+
+# Data: MIT-BIH Arrhythmia Database
+#   - 48 records, 47 patients
+#   - Skip 102, 104, 107, 217 (they have paced beats)
+
+# Sampling rate: 360 Hz (native, no resampling)
+
+# Channel: MLII (channel 0, cleanest QRS)
+
+# Filter: Butterworth bandpass, order 3
+#   - Use filtfilt so the R-peak doesn't shift
+#   - Band: 0.5–40 Hz
+#       * 0.5 Hz removes baseline wander
+#       * 40 Hz keeps P/T waves (AAMI EC57 monitor band)
+
+# Windowing: 1 second per beat (360 samples)
+#   - 180 samples before R, 180 after
+#   - This covers full P-QRS-T
+
+# Normalization: Z-score
+#   - Note: decide per-window vs per-record
+
+# Feature size: 32
+#   - Compresses 360 samples down to 32
+#   - Still ~3 samples across the QRS (enough to keep its shape)
+#   - Power of 2, so it plays nice with hardware
+#   - Will compare against 24, 30, 32, 36, 40 later
+
+# Labels: AAMI 5-class
+#   - N <- {N, L, R, e, j}
+#   - S <- {A, a, J, S}
+#   - V <- {V, E}
+#   - F <- {F}
+#   - Q <- {/, f, Q}
+
 
 dataset:
-  name: "mit-bih"
-  raw_dir : "data/mitbih"
-  processed_dir : "data/processed"
-  sampling_frequecy : 360
-  preferred_channel: "MLII"
-  fallback_channel: 0
+  name: MIT-BIH
+  raw_dir: data/mitbih
+  processed_dir: data/processed
+  sampling_frequency: 360
+
+channel:
+  preferred: MLII
+  fallback_index: 0
+
+filter:
+  type: butterworth
+  order: 3
+  lowcut: 0.5
+  highcut: 40.0
+  zero_phase: true
+
+segmentation:
+  pre_r_samples: 180
+  post_r_samples: 180
+  window_size: 360
+
+labels:
+  scheme: AAMI
+  classes:
+    - N
+    - S
+    - V
+    - F
+    - Q
+
+normalization:
+  method: zscore
+  epsilon: 1.0e-8
+
+resampling:
+  method: linear_interpolation
+  target_features: 32

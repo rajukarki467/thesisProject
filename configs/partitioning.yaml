@@ -1,0 +1,43 @@
+# configuration for MIT-BIH patient-level federated partitioning.
+# Paths are relative to the project root (the directory containing this file's parent).
+
+project:
+  seed: 42
+  expected_records: 48
+  class_names: ["N", "S", "V", "F", "Q"]
+  class_mapping:
+    N: 0
+    S: 1
+    V: 2
+    F: 3
+    Q: 4
+
+datasets:
+  standard: "data/processed/mitbih_preprocessed.npz"
+  pantomkins: "data/pantomkinsprocessed/mitbih_preprocessed.npz"
+
+split:
+  # These are record counts, not patient-group counts.
+  train_records: 33
+  validation_records: 7
+  test_records: 8
+  # MIT-BIH records 201 and 202 belong to the same patient.
+  paired_records:
+    - ["201", "202"]
+  split_file: "data/partitions/patient_splits.json"
+  reuse_existing: true
+
+federated:
+  num_clients: 8
+  dirichlet_alphas: [0.1, 0.5, 1.0]
+  dirichlet_restarts: 200
+  output_dir: "data/partitions"
+  # Build the patient/client mapping from the standard dataset and reuse it
+  # for Pan-Tompkins so both preprocessing methods have identical clients.
+  mapping_reference_dataset: "standard"
+
+analysis:
+  save_record_class_csv: true
+  save_client_class_csv: true
+  save_heterogeneity_csv: true
+  print_client_distributions: true

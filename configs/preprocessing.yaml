@@ -1,0 +1,10 @@
+# Configuration for MIT-BIH ECG Preprocessing and Federated Partitioning
+seed : 42
+
+dataset:
+  name: "mit-bih"
+  raw_dir : "data/mitbih"
+  processed_dir : "data/processed"
+  sampling_frequecy : 360
+  preferred_channel: "MLII"
+  fallback_channel: 0

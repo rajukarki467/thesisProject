@@ -1,3 +1,4 @@
+### standard/fastkan_fedprox.yaml
 model:
   name: fastkan
   input_dim: 32

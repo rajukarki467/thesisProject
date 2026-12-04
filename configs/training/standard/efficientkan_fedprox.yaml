@@ -1,4 +1,4 @@
-
+## standard/efficientkan_fedprox.yaml
 model:
   name: efficientkan
   input_dim: 32

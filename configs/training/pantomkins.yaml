@@ -1,4 +1,4 @@
-
+## Configuration file for training on the Pantomkins dataset
 experiment:
   dataset: pantomkins
   seed: 42

@@ -1,4 +1,4 @@
-
+# pantomkins/efficientkan_fedavg.yaml
 model:
   name: efficientkan
   input_dim: 32

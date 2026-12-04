@@ -1,4 +1,4 @@
-
+# pantomkins/fmlp.yaml
 model:
   name: fmlp
   input_dim: 32

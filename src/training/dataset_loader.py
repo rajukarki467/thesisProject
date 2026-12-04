@@ -57,6 +57,11 @@ def load_npz(file_path):
             f"Feature-label mismatch in {file_path}"
         )
 
+    if len(X) == 0:
+        raise ValueError(
+            f"Empty dataset found in {file_path}"
+        )
+    
     if X.ndim != 2 or X.shape[1] != 32:
         raise ValueError(
             f"Expected X shape (N, 32), got {X.shape}"
@@ -109,6 +114,8 @@ def make_loader(
     batch_size=64,
     shuffle=False
 ):
+    if batch_size <= 0:
+        raise ValueError("batch_size must be greater than zero.")
 
     dataset = TensorDataset(
         torch.from_numpy(X),

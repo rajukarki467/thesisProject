@@ -1,0 +1,15 @@
+model:
+  name: fastkan
+  input_dim: 32
+  hidden_dims: [64]
+  output_dim: 5
+
+federated:
+  algorithm: fedprox
+  proximal_mu: 0.01
+
+training:
+  learning_rate: 0.001
+  optimizer: adam
+  local_epochs: 3
+  batch_size: 64

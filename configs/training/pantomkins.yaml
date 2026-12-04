@@ -1,0 +1,91 @@
+
+experiment:
+  dataset: pantomkins
+  seed: 42
+  num_clients: 8
+  num_rounds: 50
+  local_epochs: 3
+  batch_size: 64
+
+data:
+  train_dir: data/partitions/pantomkins
+  validation_file: data/partitions/pantomkins/validation.npz
+  test_file: data/partitions/pantomkins/test.npz
+  input_dim: 32
+  num_classes: 5
+
+federated:
+  client_fraction: 1.0
+  alphas:
+    - 0.1
+    - 0.5
+    - 1.0
+
+  aggregation: fedavg
+
+training:
+  optimizer: adam
+  learning_rate: 0.001
+  weight_decay: 0.0001
+
+communication:
+  enabled: true
+
+  simulation:
+    enabled: true
+    mode: sequential
+    bandwidth_mbps: 10
+    latency_ms: 50
+
+  measure:
+    upload_bytes: true
+    download_bytes: true
+    model_serialization_bytes: true
+    total_bytes_per_round: true
+    cumulative_bytes: true
+
+  estimate:
+    upload_time: true
+    download_time: true
+    include_latency: true
+
+monitoring:
+  enabled: true
+
+  timing:
+    total_training_time: true
+    round_wall_clock_time: true
+    client_training_time: true
+    aggregation_time: true
+    communication_time: true
+
+  system:
+    cpu_usage: true
+    memory_usage: true
+
+  logging:
+    round_metrics: true
+    client_metrics: true
+    system_metrics: true
+
+evaluation:
+  metrics:
+    - accuracy
+    - precision_macro
+    - recall_macro
+    - f1_macro
+    - f1_weighted
+    - confusion_matrix
+
+  federated_metrics:
+    - total_communication_mb
+    - communication_mb_per_round
+    - upload_mb_per_client
+    - download_mb_per_client
+    - average_round_time_seconds
+    - total_training_time_seconds
+    - average_client_training_time_seconds
+    - average_aggregation_time_seconds
+    - average_communication_time_seconds
+    - model_parameters
+    - model_size_mb

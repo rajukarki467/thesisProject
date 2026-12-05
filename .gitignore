@@ -97,8 +97,7 @@ data/partitions/*
 *.onnx
 *.safetensors
 
-# Anchor to root to avoid ignoring src/models/
-/checkpoints/
+checkpoints/
 /models/
 /saved_models/
 /model_checkpoints/
@@ -109,7 +108,8 @@ data/partitions/*
 # ============================================================
 
 *.log
-/logs/
+logs/
+results/**/communication/
 
 runs/
 tensorboard/

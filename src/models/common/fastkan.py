@@ -71,11 +71,15 @@ class FastKAN(nn.Module):
         input_dim=32,
         hidden_dims=None,
         output_dim=5,
-        grid_size=5
+        grid_size=5,
+        dropout=0.0,
     ):
         super().__init__()
 
-        hidden_dims = hidden_dims or [64]
+        if not 0.0 <= dropout < 1.0:
+            raise ValueError(f"dropout must be in [0.0, 1.0), got {dropout}")
+
+        hidden_dims = hidden_dims or [16,8]
 
         dimensions = [
             input_dim,
@@ -101,6 +105,8 @@ class FastKAN(nn.Module):
             *layers
         )
 
+        self.dropout = nn.Dropout(dropout)
+
         self.classifier = nn.Linear(
             dimensions[-1],
             output_dim
@@ -113,6 +119,7 @@ class FastKAN(nn.Module):
                 f"Expected (batch, features), got {x.shape}"
             )
 
-        x = self.feature_extractor(x)
+        for layer in self.feature_extractor:
+            x = self.dropout(layer(x))
 
         return self.classifier(x)

@@ -8,11 +8,13 @@ class PanTompkinsFMLP(MLP):
         self,
         input_dim=32,
         hidden_dims=None,
-        output_dim=5
+        output_dim=5,
+        dropout=0.0,
     ):
 
         super().__init__(
             input_dim=input_dim,
             hidden_dims=hidden_dims,
-            output_dim=output_dim
+            output_dim=output_dim,
+            dropout=dropout,
         )

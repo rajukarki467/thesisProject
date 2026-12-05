@@ -204,9 +204,13 @@ def main():
     print("\nModel Configuration")
     print("-" * 75)
 
+    dropout = float(model_cfg.get("dropout", training.get("dropout", 0.0)))
+    early_stopping_cfg = training.get("early_stopping") or {}
+
     print(f"Input Dimension      : {model_cfg['input_dim']}")
     print(f"Hidden Dimensions    : {model_cfg['hidden_dims']}")
     print(f"Output Classes       : {model_cfg['output_dim']}")
+    print(f"Dropout              : {dropout}")
 
     print("\nLocal Training Configuration")
     print("-" * 75)
@@ -220,6 +224,12 @@ def main():
     batch_size = training.get("batch_size", exp.get("batch_size", 32))
     print(f"Batch Size           : {batch_size}")
     print(f"Weight Decay         : {training.get('weight_decay', 0.0001)}")
+    print(
+        f"Early Stopping       : "
+        f"{'enabled' if early_stopping_cfg.get('enabled') else 'disabled'}"
+        f" (monitor={early_stopping_cfg.get('monitor', 'val_accuracy')}, "
+        f"patience={early_stopping_cfg.get('patience', 5)})"
+    )
 
     # --------------------------------------------------
     # 9. Load federated data
@@ -256,7 +266,7 @@ def main():
 
     print("\nInitializing Global Model...", flush=True)
 
-    model = create_model(model_cfg, device=device)
+    model = create_model(model_cfg, device=device, dropout=dropout)
 
     total_parameters = sum(
         parameter.numel()

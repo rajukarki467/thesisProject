@@ -493,7 +493,13 @@ def generate_all_comparisons(project_root: str | Path | None = None) -> dict:
                     )
                 X_val, y_val = val_cache[ds]
                 cfg = yaml.safe_load(cfg_path.read_text())
-                model = create_model(cfg["model"], device=eval_device)
+                dropout = float(
+                    cfg.get("model", {}).get(
+                        "dropout",
+                        cfg.get("training", {}).get("dropout", 0.0),
+                    )
+                )
+                model = create_model(cfg["model"], device=eval_device, dropout=dropout)
                 model.load_state_dict(_load_state_dict(weights_path, eval_device))
                 model.eval()
                 with torch.no_grad():

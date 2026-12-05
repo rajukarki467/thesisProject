@@ -2,7 +2,7 @@
 model:
   name: fmlp
   input_dim: 32
-  hidden_dims: [64,32]
+  hidden_dims: [32, 16]
   output_dim: 5
 
 federated:
@@ -14,3 +14,10 @@ training:
   optimizer: adam
   local_epochs: 3
   batch_size: 32
+  dropout: 0.3
+  early_stopping:
+    enabled: true
+    monitor: val_accuracy
+    mode: max
+    patience: 5
+    min_delta: 0.001

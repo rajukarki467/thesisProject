@@ -226,7 +226,7 @@ class EfficientKAN(nn.Module):
     Example:
         EfficientKAN(
             input_dim=32,
-            hidden_dims=[64],
+            hidden_dims=[16,8],
             output_dim=5
         )
     """
@@ -238,12 +238,16 @@ class EfficientKAN(nn.Module):
         output_dim=5,
         grid_size=5,
         spline_order=3,
-        grid_range=(-5, 5)
+        grid_range=(-5, 5),
+        dropout=0.0,
     ):
         super().__init__()
 
+        if not 0.0 <= dropout < 1.0:
+            raise ValueError(f"dropout must be in [0.0, 1.0), got {dropout}")
+
         if hidden_dims is None:
-            hidden_dims = [64]
+            hidden_dims = [32, 16]
 
         dimensions = [
             input_dim,
@@ -266,11 +270,14 @@ class EfficientKAN(nn.Module):
             )
 
         self.layers = nn.ModuleList(layers)
+        self.dropout = nn.Dropout(dropout)
 
     def forward(self, x):
 
-        for layer in self.layers:
+        for idx, layer in enumerate(self.layers):
             x = layer(x)
+            if idx < len(self.layers) - 1:
+                x = self.dropout(x)
 
         # Return logits; CrossEntropyLoss expects unnormalized logits.
         return x

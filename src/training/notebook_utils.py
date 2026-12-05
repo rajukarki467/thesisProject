@@ -55,6 +55,7 @@ def load_model_experiments(project_root: Path, model_name: str, algorithm: str) 
                 ("client_summary", "logs/client_summary.csv"),
                 ("system_metrics", "logs/system_metrics.csv"),
                 ("communication", "communication/communication_metrics.csv"),
+                ("confusion_matrix", "logs/confusion_matrix.csv"),
                 ("metadata", "logs/experiment_metadata.json"),
                 ("test_metrics", "logs/test_metrics.json"),
             ]:
@@ -77,6 +78,7 @@ def load_model_experiments(project_root: Path, model_name: str, algorithm: str) 
                 "best_val_loss": np.nan,
                 "test_acc": test.get("accuracy", np.nan),
                 "test_loss": test.get("loss", np.nan),
+                "f1_macro": meta.get("f1_macro", test.get("f1_macro", np.nan)),
                 "total_comm_mb": meta.get("total_communication_mb", np.nan),
                 "total_train_time_s": meta.get("total_training_time_seconds", np.nan),
                 "inference_latency_ms": meta.get("inference_latency_ms", np.nan),

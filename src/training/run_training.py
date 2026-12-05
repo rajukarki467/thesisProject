@@ -3,6 +3,7 @@
 
 import argparse
 import random
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -32,6 +33,78 @@ def set_seed(seed):
 # --------------------------------------------------
 # 2. Load YAML configuration
 # --------------------------------------------------
+
+@dataclass
+class TrainingConfig:
+    """Typed schema for the YAML `training` section."""
+
+    optimizer: str = "adam"
+    learning_rate: float = 0.001
+    local_epochs: int = 3
+    batch_size: int = 32
+    dropout: float = 0.0
+    weight_decay: float = 0.0001
+    label_smoothing: float = 0.0
+    grad_clip_norm: float | None = None
+    class_weights: str | bool | None = "sqrt_inv"
+    lr_scheduler: dict | None = field(
+        default_factory=lambda: {"type": "cosine", "min_lr": 5.0e-5}
+    )
+    early_stopping: dict | None = field(
+        default_factory=lambda: {
+            "enabled": True,
+            "monitor": "val_accuracy",
+            "mode": "max",
+            "patience": 15,
+            "min_delta": 0.001,
+        }
+    )
+
+    @classmethod
+    def from_dict(cls, training: dict, exp: dict | None = None) -> "TrainingConfig":
+        exp = exp or {}
+        grad_clip = training.get("grad_clip_norm")
+        if "lr_scheduler" in training:
+            raw_sched = training["lr_scheduler"]
+            if isinstance(raw_sched, dict):
+                lr_scheduler = dict(raw_sched)
+                if str(lr_scheduler.get("type", "")).lower() == "cosine":
+                    lr_scheduler.setdefault("min_lr", 5.0e-5)
+            else:
+                lr_scheduler = raw_sched
+        else:
+            lr_scheduler = {"type": "cosine", "min_lr": 5.0e-5}
+
+        if "early_stopping" in training:
+            raw_es = training["early_stopping"]
+            if isinstance(raw_es, dict):
+                early_stopping = dict(raw_es)
+                early_stopping.setdefault("patience", 15)
+            else:
+                early_stopping = raw_es
+        else:
+            early_stopping = {
+                "enabled": True,
+                "monitor": "val_accuracy",
+                "mode": "max",
+                "patience": 15,
+                "min_delta": 0.001,
+            }
+
+        return cls(
+            optimizer=str(training["optimizer"]),
+            learning_rate=float(training["learning_rate"]),
+            local_epochs=int(training.get("local_epochs", exp.get("local_epochs", 3))),
+            batch_size=int(training.get("batch_size", exp.get("batch_size", 32))),
+            dropout=float(training.get("dropout", 0.0)),
+            weight_decay=float(training.get("weight_decay", 0.0001)),
+            label_smoothing=float(training.get("label_smoothing", 0.0)),
+            grad_clip_norm=float(grad_clip) if grad_clip is not None else None,
+            class_weights=training.get("class_weights", "sqrt_inv"),
+            lr_scheduler=lr_scheduler,
+            early_stopping=early_stopping,
+        )
+
 
 def load_yaml(path):
     with open(path, "r") as file:
@@ -144,12 +217,13 @@ def main():
     training = config["training"]
     fed = config["federated"]
     model_cfg = config["model"]
+    training_cfg = TrainingConfig.from_dict(training, exp=exp)
 
     seed = exp["seed"]
     set_seed(seed)
 
     num_clients = exp["num_clients"]
-    num_rounds = exp["num_rounds"]
+    num_rounds = int(exp.get("num_rounds", 50))
 
     algorithm = str(
         fed.get("algorithm", "fedavg")
@@ -204,8 +278,8 @@ def main():
     print("\nModel Configuration")
     print("-" * 75)
 
-    dropout = float(model_cfg.get("dropout", training.get("dropout", 0.0)))
-    early_stopping_cfg = training.get("early_stopping") or {}
+    dropout = float(model_cfg.get("dropout", training_cfg.dropout))
+    early_stopping_cfg = training_cfg.early_stopping or {}
 
     print(f"Input Dimension      : {model_cfg['input_dim']}")
     print(f"Hidden Dimensions    : {model_cfg['hidden_dims']}")
@@ -215,20 +289,21 @@ def main():
     print("\nLocal Training Configuration")
     print("-" * 75)
 
-    print(f"Optimizer            : {training['optimizer']}")
-    print(f"Learning Rate        : {training['learning_rate']}")
-    print(
-        f"Local Epochs         : "
-        f"{training.get('local_epochs', exp.get('local_epochs', 3))}"
-    )
-    batch_size = training.get("batch_size", exp.get("batch_size", 32))
+    print(f"Optimizer            : {training_cfg.optimizer}")
+    print(f"Learning Rate        : {training_cfg.learning_rate}")
+    print(f"Local Epochs         : {training_cfg.local_epochs}")
+    batch_size = training_cfg.batch_size
     print(f"Batch Size           : {batch_size}")
-    print(f"Weight Decay         : {training.get('weight_decay', 0.0001)}")
+    print(f"Weight Decay         : {training_cfg.weight_decay}")
+    print(f"Label Smoothing      : {training_cfg.label_smoothing}")
+    print(f"Grad Clip Norm       : {training_cfg.grad_clip_norm}")
+    print(f"Class Weights        : {training_cfg.class_weights}")
+    print(f"LR Scheduler         : {training_cfg.lr_scheduler}")
     print(
         f"Early Stopping       : "
         f"{'enabled' if early_stopping_cfg.get('enabled') else 'disabled'}"
         f" (monitor={early_stopping_cfg.get('monitor', 'val_accuracy')}, "
-        f"patience={early_stopping_cfg.get('patience', 5)})"
+        f"patience={early_stopping_cfg.get('patience', 15)})"
     )
 
     # --------------------------------------------------
@@ -304,19 +379,21 @@ def main():
         "clients": clients,
         "validation_loader": validation_loader,
         "num_rounds": num_rounds,
-        "learning_rate": training["learning_rate"],
-        "local_epochs": training.get(
-            "local_epochs",
-            exp.get("local_epochs", 3)
-        ),
-        "optimizer_name": training["optimizer"],
-        "weight_decay": training.get("weight_decay", 0.0001),
+        "learning_rate": training_cfg.learning_rate,
+        "local_epochs": training_cfg.local_epochs,
+        "optimizer_name": training_cfg.optimizer,
+        "weight_decay": training_cfg.weight_decay,
         "device": device,
         "output_dir": output_dir,
         "test_loader": test_loader,
         "comm_config": config.get("communication"),
         "monitoring_config": config.get("monitoring"),
-        "early_stopping_config": training.get("early_stopping"),
+        "early_stopping_config": training_cfg.early_stopping,
+        "label_smoothing": training_cfg.label_smoothing,
+        "grad_clip_norm": training_cfg.grad_clip_norm,
+        "class_weights": training_cfg.class_weights,
+        "lr_scheduler_config": training_cfg.lr_scheduler,
+        "num_classes": int(model_cfg["output_dim"]),
     }
 
     # --------------------------------------------------

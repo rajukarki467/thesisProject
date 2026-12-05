@@ -40,6 +40,58 @@ def serialized_model_size(model: nn.Module) -> int:
     return model_size_bytes(model.state_dict())
 
 
+def compute_class_weights(
+    all_labels,
+    num_classes: int,
+    mode: str | None = "sqrt_inv",
+) -> torch.Tensor:
+    """Compute normalized per-class weights under uniform, balanced, sqrt_inv, or capped mode."""
+    if isinstance(all_labels, torch.Tensor):
+        labels_arr = all_labels.detach().cpu().numpy().astype(np.int64)
+    else:
+        labels_arr = np.asarray(all_labels, dtype=np.int64)
+
+    counts = np.bincount(labels_arr, minlength=num_classes)
+    counts = np.maximum(counts, 1)  # avoid /0
+    inv = len(labels_arr) / (num_classes * counts)
+    norm_mode = mode.lower() if isinstance(mode, str) else mode
+    if norm_mode in (None, "none", "uniform"):
+        w = np.ones(num_classes, dtype=np.float64)
+    elif norm_mode == "balanced":
+        w = inv  # OLD behaviour
+    elif norm_mode == "sqrt_inv":
+        w = np.sqrt(inv)  # NEW default
+    elif norm_mode == "capped":
+        w = np.minimum(inv, 5.0)  # NEW alt
+    else:
+        raise ValueError(f"Unknown class_weights mode: {mode}")
+    w = w / w.mean()  # normalise
+    return torch.tensor(w, dtype=torch.float32)
+
+
+def compute_global_class_weights(
+    clients: dict,
+    num_classes: int,
+    device=None,
+    mode: str | None = "sqrt_inv",
+) -> torch.Tensor:
+    """Compute global class weights once across all concatenated client partitions."""
+    all_labels = []
+    for loader in clients.values():
+        dataset = loader.dataset
+        if hasattr(dataset, "tensors") and len(dataset.tensors) >= 2:
+            all_labels.append(dataset.tensors[1].detach().cpu().numpy())
+        else:
+            for _, y in loader:
+                all_labels.append(y.detach().cpu().numpy())
+
+    concat_labels = np.concatenate(all_labels).astype(np.int64)
+    if concat_labels.size == 0:
+        raise ValueError("Cannot compute class weights from empty client partitions.")
+    tensor = compute_class_weights(concat_labels, num_classes=num_classes, mode=mode)
+    return tensor.to(device) if device is not None else tensor
+
+
 def evaluate_model(
     model: nn.Module,
     loader,
@@ -237,7 +289,7 @@ class FederatedServer:
         validation_loader,
         algorithm: str = "fedavg",
         proximal_mu: float = 0.0,
-        num_rounds: int = 10,
+        num_rounds: int = 50,
         learning_rate: float = 0.001,
         local_epochs: int = 3,
         optimizer_name: str = "adam",
@@ -248,6 +300,11 @@ class FederatedServer:
         comm_config: dict | None = None,
         monitoring_config: dict | None = None,
         early_stopping_config: dict | None = None,
+        label_smoothing: float = 0.0,
+        grad_clip_norm: float | None = None,
+        class_weights: str | bool | torch.Tensor | None = "sqrt_inv",
+        lr_scheduler_config: dict | None = None,
+        num_classes: int = len(AAMI_CLASSES),
     ):
         self.algorithm = algorithm.lower()
         if self.algorithm not in ("fedavg", "fedprox"):
@@ -271,6 +328,53 @@ class FederatedServer:
         self.local_epochs = int(local_epochs)
         self.optimizer_name = optimizer_name
         self.weight_decay = float(weight_decay)
+        self.num_classes = int(num_classes)
+        self.label_smoothing = float(label_smoothing)
+        self.grad_clip_norm = (
+            float(grad_clip_norm) if grad_clip_norm is not None else None
+        )
+        self.lr_scheduler_config = lr_scheduler_config
+
+        if isinstance(class_weights, torch.Tensor):
+            self.class_weights_mode = "tensor"
+            self.global_class_weights = class_weights.to(
+                device=self.device, dtype=torch.float32
+            )
+        else:
+            if class_weights is True:
+                resolved_mode = "balanced"
+            elif class_weights is False or class_weights is None:
+                resolved_mode = "none"
+            else:
+                resolved_mode = str(class_weights).lower()
+            self.class_weights_mode = resolved_mode
+            self.global_class_weights = compute_global_class_weights(
+                clients=self.clients,
+                num_classes=self.num_classes,
+                device=self.device,
+                mode=resolved_mode,
+            )
+
+        self.lr_scheduler = None
+        self._lr_tracker_optimizer = None
+        self.lr_scheduler_desc = "none"
+        if lr_scheduler_config:
+            sched_type = str(lr_scheduler_config.get("type", "")).lower()
+            if sched_type == "cosine":
+                min_lr = float(lr_scheduler_config.get("min_lr", 5.0e-5))
+                # Track the round-level LR schedule so all clients step identically each round.
+                self._lr_tracker_optimizer = torch.optim.SGD(
+                    [torch.nn.Parameter(torch.zeros(1), requires_grad=False)],
+                    lr=self.learning_rate,
+                )
+                self.lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                    self._lr_tracker_optimizer,
+                    T_max=self.num_rounds,
+                    eta_min=min_lr,
+                )
+                self.lr_scheduler_desc = f"cosine(min_lr={min_lr})"
+            elif sched_type not in ("", "none"):
+                raise ValueError(f"Unsupported lr_scheduler type: {sched_type}")
 
         self.output_dir = Path(output_dir)
         self.ckpt_dir = self.output_dir / "checkpoints"
@@ -290,7 +394,7 @@ class FederatedServer:
         self.early_stopping_enabled = bool(es_cfg.get("enabled", False))
         self.early_stopping_monitor = str(es_cfg.get("monitor", "val_accuracy")).lower()
         self.early_stopping_mode = str(es_cfg.get("mode", "max")).lower()
-        self.early_stopping_patience = int(es_cfg.get("patience", 5))
+        self.early_stopping_patience = int(es_cfg.get("patience", 15))
         self.early_stopping_min_delta = float(es_cfg.get("min_delta", 0.0))
 
     def _run_client_round(
@@ -300,6 +404,7 @@ class FederatedServer:
         train_loader,
         global_model_bytes: int,
         client_cum_comm_bytes: dict,
+        round_lr: float,
     ) -> tuple[dict, dict, list[dict]]:
         """Execute local training, per-client validation, profiling, latency, and power."""
         client_start = time.perf_counter()
@@ -308,12 +413,15 @@ class FederatedServer:
             train_res = train_local_model(
                 global_model=self.model,
                 train_loader=train_loader,
-                learning_rate=self.learning_rate,
+                learning_rate=round_lr,
                 local_epochs=self.local_epochs,
                 optimizer_name=self.optimizer_name,
                 weight_decay=self.weight_decay,
                 device=self.device,
                 proximal_mu=self.proximal_mu,
+                class_weights=self.global_class_weights,
+                label_smoothing=self.label_smoothing,
+                grad_clip_norm=self.grad_clip_norm,
             )
 
         prof_metrics = prof.metrics()
@@ -438,8 +546,31 @@ class FederatedServer:
 
         training_start = time.perf_counter()
 
+        min_lr_val = (
+            float(self.lr_scheduler_config.get("min_lr", 5.0e-5))
+            if self.lr_scheduler_config
+            else None
+        )
+        print(
+            f"[INFO] class_weights(mode={self.class_weights_mode}) = {self.global_class_weights}",
+            flush=True,
+        )
+        print(f"[INFO] label_smoothing = {self.label_smoothing}", flush=True)
+        print(
+            f"[INFO] local_epochs={self.local_epochs}, num_rounds={self.num_rounds}, "
+            f"min_lr={min_lr_val}, patience={self.early_stopping_patience}",
+            flush=True,
+        )
+        print(f"[INFO] grad_clip_norm = {self.grad_clip_norm}", flush=True)
+        print(f"[INFO] lr_scheduler = {self.lr_scheduler_desc}", flush=True)
+
         for round_number in range(1, self.num_rounds + 1):
-            print(f"\nRound {round_number}/{self.num_rounds}", flush=True)
+            current_lr = (
+                self._lr_tracker_optimizer.param_groups[0]["lr"]
+                if self._lr_tracker_optimizer is not None
+                else self.learning_rate
+            )
+            print(f"\nRound {round_number}/{self.num_rounds} (lr={current_lr:.6g})", flush=True)
             print("-" * 70, flush=True)
             round_start = time.perf_counter()
 
@@ -454,6 +585,7 @@ class FederatedServer:
                     train_loader=train_loader,
                     global_model_bytes=global_model_bytes,
                     client_cum_comm_bytes=client_cum_comm_bytes,
+                    round_lr=current_lr,
                 )
                 client_states.append(payload["state_dict"])
                 client_sizes.append(payload["num_samples"])
@@ -490,6 +622,11 @@ class FederatedServer:
                 r["simulated_idle_wait_energy_joules"] = (
                     r["simulated_idle_power_watts"] * idle_wait_s
                 )
+
+            # Step round-level LR scheduler once per round after local training, before aggregation.
+            if self.lr_scheduler is not None:
+                self._lr_tracker_optimizer.step()
+                self.lr_scheduler.step()
 
             # Server aggregation
             aggregation_start = time.perf_counter()
@@ -780,6 +917,14 @@ class FederatedServer:
             "learning_rate": self.learning_rate,
             "optimizer": self.optimizer_name,
             "weight_decay": self.weight_decay,
+            "label_smoothing": self.label_smoothing,
+            "grad_clip_norm": self.grad_clip_norm,
+            "class_weights": (
+                self.global_class_weights.detach().cpu().tolist()
+                if self.global_class_weights is not None
+                else None
+            ),
+            "lr_scheduler": self.lr_scheduler_desc,
             "device": str(self.device),
             "model_parameters": model_parameters,
             "model_size_mb": global_model_bytes / (1024 ** 2),
@@ -858,7 +1003,7 @@ def run_federated_training(
     validation_loader,
     algorithm="fedavg",
     proximal_mu=0.0,
-    num_rounds=10,
+    num_rounds=50,
     learning_rate=0.001,
     local_epochs=3,
     optimizer_name="adam",
@@ -869,6 +1014,11 @@ def run_federated_training(
     comm_config=None,
     monitoring_config=None,
     early_stopping_config=None,
+    label_smoothing=0.0,
+    grad_clip_norm=None,
+    class_weights="sqrt_inv",
+    lr_scheduler_config=None,
+    num_classes=len(AAMI_CLASSES),
 ):
     """Convenience wrapper to instantiate `FederatedServer` and run training."""
     server = FederatedServer(
@@ -888,5 +1038,10 @@ def run_federated_training(
         comm_config=comm_config,
         monitoring_config=monitoring_config,
         early_stopping_config=early_stopping_config,
+        label_smoothing=label_smoothing,
+        grad_clip_norm=grad_clip_norm,
+        class_weights=class_weights,
+        lr_scheduler_config=lr_scheduler_config,
+        num_classes=num_classes,
     )
     return server.run()

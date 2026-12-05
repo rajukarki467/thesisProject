@@ -14,16 +14,16 @@ federated:
 training:
   learning_rate: 0.0005
   optimizer: adam
-  local_epochs: 1
+  local_epochs: 3
   batch_size: 32
   dropout: 0.5
   weight_decay: 0.001
-  label_smoothing: 0.1
+  label_smoothing: 0.0
   grad_clip_norm: 1.0
-  class_weights: balanced
+  class_weights: sqrt_inv
   early_stopping:
     enabled: true
     monitor: val_accuracy
     mode: max
-    patience: 10
+    patience: 15
     min_delta: 0.001

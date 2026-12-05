@@ -22,6 +22,9 @@ def train_local_model(
     weight_decay=0.0001,
     device="auto",
     proximal_mu=0.0,
+    class_weights=None,
+    label_smoothing=0.0,
+    grad_clip_norm=None,
 ):
     if proximal_mu < 0:
         raise ValueError("proximal_mu must be non-negative.")
@@ -39,7 +42,15 @@ def train_local_model(
         if proximal_mu > 0
         else None
     )
-    criterion = nn.CrossEntropyLoss()
+    weight_tensor = (
+        class_weights.to(device=device, dtype=torch.float32)
+        if class_weights is not None
+        else None
+    )
+    criterion = nn.CrossEntropyLoss(
+        weight=weight_tensor,
+        label_smoothing=float(label_smoothing),
+    )
 
     if optimizer_name.lower() == "adam":
         optimizer = torch.optim.Adam(
@@ -77,6 +88,11 @@ def train_local_model(
                 objective = classification_loss
 
             objective.backward()
+            if grad_clip_norm is not None and grad_clip_norm > 0:
+                torch.nn.utils.clip_grad_norm_(
+                    model.parameters(),
+                    max_norm=float(grad_clip_norm),
+                )
             optimizer.step()
 
             n = y.size(0)

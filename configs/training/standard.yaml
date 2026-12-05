@@ -3,8 +3,8 @@ experiment:
   dataset: standard
   seed: 42
   num_clients: 8
-  num_rounds: 20
-  local_epochs: 1
+  num_rounds: 50
+  local_epochs: 3
   batch_size: 32
 
 data:
@@ -28,17 +28,17 @@ training:
   optimizer: adam
   learning_rate: 0.0005
   weight_decay: 0.0001
-  label_smoothing: 0.1        # NEW
+  label_smoothing: 0.0
   grad_clip_norm: 1.0         # NEW
-  class_weights: balanced     # NEW (compute from global train labels)
+  class_weights: sqrt_inv
   lr_scheduler:
     type: cosine
-    min_lr: 1.0e-5
+    min_lr: 5.0e-5
   early_stopping:
     enabled: true
     monitor: val_accuracy     # also log val_loss for insight
     mode: max
-    patience: 10              # was 5 (needed now that rounds > 10)
+    patience: 15
     min_delta: 0.001
 
 communication:

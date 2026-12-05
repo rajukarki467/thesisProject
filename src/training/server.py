@@ -20,6 +20,7 @@ from src.training.profiler import (
     net_transfer_seconds,
     simulate_client_power,
 )
+from src.training.visualizer import generate_experiment_plots
 
 
 def count_parameters(model: nn.Module) -> int:
@@ -134,12 +135,25 @@ def _build_client_summary(client_records: list[dict]) -> list[dict]:
                 "avg_training_time_seconds": sum(r["training_time_seconds"] for r in rows) / n,
                 "total_comm_bytes": sum(r["total_comm_bytes"] for r in rows),
                 "total_comm_mb": sum(r["total_comm_mb"] for r in rows),
+                "avg_download_time_seconds": sum(r["download_time_seconds"] for r in rows) / n,
+                "avg_upload_time_seconds": sum(r["upload_time_seconds"] for r in rows) / n,
+                "total_download_time_seconds": sum(r["download_time_seconds"] for r in rows),
+                "total_upload_time_seconds": sum(r["upload_time_seconds"] for r in rows),
+                "avg_rtt_latency_seconds": sum(r["rtt_latency_seconds"] for r in rows) / n,
                 "avg_communication_latency_seconds": (
                     sum(r["communication_latency_seconds"] for r in rows) / n
                 ),
                 "avg_total_client_latency_seconds": (
                     sum(r["total_client_latency_seconds"] for r in rows) / n
                 ),
+                "avg_idle_wait_time_seconds": sum(r["idle_wait_time_seconds"] for r in rows) / n,
+                "total_idle_wait_time_seconds": sum(r["idle_wait_time_seconds"] for r in rows),
+                "avg_compute_wait_time_seconds": sum(r["compute_wait_time_seconds"] for r in rows) / n,
+                "straggler_rounds": sum(int(r["is_straggler"]) for r in rows),
+                "avg_throughput_samples_per_sec": (
+                    sum(r["throughput_samples_per_sec"] for r in rows) / n
+                ),
+                "device_capacity_watts": last["device_capacity_watts"],
                 "avg_simulated_power_watts": (
                     sum(r["simulated_avg_power_watts"] for r in rows) / n
                 ),
@@ -148,6 +162,9 @@ def _build_client_summary(client_records: list[dict]) -> list[dict]:
                 ),
                 "total_simulated_energy_joules": sum(
                     r["simulated_total_energy_joules"] for r in rows
+                ),
+                "total_idle_wait_energy_joules": sum(
+                    r["simulated_idle_wait_energy_joules"] for r in rows
                 ),
                 "total_simulated_energy_wh": sum(
                     r["simulated_energy_wh"] for r in rows
@@ -264,8 +281,12 @@ class FederatedServer:
         download_time_s = net_transfer_seconds(download_bytes, self.bandwidth_mbps)
         upload_time_s = net_transfer_seconds(upload_bytes, self.bandwidth_mbps)
         rtt_latency_ms = 2.0 * self.latency_ms
-        comm_latency_s = download_time_s + upload_time_s + (rtt_latency_ms / 1000.0)
+        rtt_latency_s = rtt_latency_ms / 1000.0
+        comm_latency_s = download_time_s + upload_time_s + rtt_latency_s
         total_client_latency_s = train_res["training_time_seconds"] + comm_latency_s
+        throughput_sps = (
+            (num_samples * self.local_epochs) / max(train_res["training_time_seconds"], 1e-6)
+        )
 
         power_metrics = simulate_client_power(
             profiler_metrics=prof_metrics,
@@ -304,10 +325,13 @@ class FederatedServer:
             "bandwidth_mbps": self.bandwidth_mbps,
             "network_latency_ms": self.latency_ms,
             "rtt_latency_ms": rtt_latency_ms,
+            "rtt_latency_seconds": rtt_latency_s,
             "download_time_seconds": download_time_s,
             "upload_time_seconds": upload_time_s,
             "communication_latency_seconds": comm_latency_s,
             "total_client_latency_seconds": total_client_latency_s,
+            "throughput_samples_per_sec": throughput_sps,
+            "device_capacity_watts": self.power_config.max_compute_power_watts,
             **power_metrics,
         }
         for optional_key in ("gpu_util_pct_avg", "gpu_util_pct_peak", "vram_peak_mb"):
@@ -394,6 +418,24 @@ class FederatedServer:
                     f"Latency={record['communication_latency_seconds']:.3f}s, "
                     f"Power={record['simulated_avg_power_watts']:.2f}W",
                     flush=True,
+                )
+
+            # Synchronization barrier & straggler idle wait time across clients in this round
+            max_client_train_time = max(
+                r["training_time_seconds"] for r in round_client_rows
+            )
+            round_barrier_time = max(
+                r["total_client_latency_seconds"] for r in round_client_rows
+            )
+            for r in round_client_rows:
+                idle_wait_s = max(0.0, round_barrier_time - r["total_client_latency_seconds"])
+                compute_wait_s = max(0.0, max_client_train_time - r["training_time_seconds"])
+                r["round_barrier_time_seconds"] = round_barrier_time
+                r["idle_wait_time_seconds"] = idle_wait_s
+                r["compute_wait_time_seconds"] = compute_wait_s
+                r["is_straggler"] = 1 if abs(idle_wait_s) < 1e-9 else 0
+                r["simulated_idle_wait_energy_joules"] = (
+                    r["simulated_idle_power_watts"] * idle_wait_s
                 )
 
             # Server aggregation
@@ -485,6 +527,13 @@ class FederatedServer:
                     "estimated_latency_time_seconds": estimated_latency_time,
                     "mean_client_latency_seconds": mean_client_latency,
                     "max_client_latency_seconds": max_client_latency,
+                    "round_barrier_time_seconds": round_barrier_time,
+                    "mean_idle_wait_time_seconds": (
+                        sum(r["idle_wait_time_seconds"] for r in round_client_rows) / num_clients
+                    ),
+                    "max_idle_wait_time_seconds": max(
+                        r["idle_wait_time_seconds"] for r in round_client_rows
+                    ),
                     "upload_bytes": round_upload_bytes,
                     "download_bytes": round_download_bytes,
                     "total_communication_bytes": total_communication_bytes,
@@ -542,6 +591,13 @@ class FederatedServer:
                     "cumulative_energy_wh": cumulative_energy_joules / 3600.0,
                     "mean_client_latency_seconds": mean_client_latency,
                     "max_client_latency_seconds": max_client_latency,
+                    "round_barrier_time_seconds": round_barrier_time,
+                    "mean_idle_wait_time_seconds": (
+                        sum(r["idle_wait_time_seconds"] for r in round_client_rows) / num_clients
+                    ),
+                    "max_idle_wait_time_seconds": max(
+                        r["idle_wait_time_seconds"] for r in round_client_rows
+                    ),
                     "inference_latency_ms": validation["inference_latency_ms"],
                 }
             )
@@ -682,6 +738,14 @@ class FederatedServer:
         }
         write_json(self.log_dir / "experiment_metadata.json", metadata)
 
+        plot_info = generate_experiment_plots(
+            output_dir=self.output_dir,
+            eval_model=eval_model,
+            eval_loader=self.test_loader or self.validation_loader,
+            device=self.device,
+            title_prefix=self.algorithm.upper(),
+        )
+
         print(f"\nFederated training ({self.algorithm.upper()}) completed.")
         print(f"Total training time : {total_training_time:.2f} seconds")
         print(
@@ -691,6 +755,7 @@ class FederatedServer:
             f"Total sim energy    : {cumulative_energy_joules:.2f} J "
             f"({cumulative_energy_joules / 3600.0:.6f} Wh)"
         )
+        print(f"Plots saved to      : {plot_info['plots_dir']}")
 
         return {
             "model": self.model,
@@ -700,6 +765,7 @@ class FederatedServer:
             "client_summary": client_summary_rows,
             "communication_metrics": communication_records,
             "system_metrics": system_records,
+            "plots": plot_info["generated_files"],
             "metadata": metadata,
         }
 

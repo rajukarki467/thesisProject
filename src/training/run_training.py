@@ -90,6 +90,12 @@ def main():
         default="cpu"
     )
 
+    parser.add_argument(
+        "--skip-global-plots",
+        action="store_true",
+        help="Skip refreshing results/final_evaluation/ after this run."
+    )
+
     args = parser.parse_args()
 
     dataset = args.dataset
@@ -384,6 +390,12 @@ def main():
     print("\nSaved Results")
     print("-" * 75)
     print(f"Output Directory: {output_dir}")
+    print(f"Plots Directory : {output_dir / 'plots'}")
+
+    if not args.skip_global_plots:
+        from src.training.visualizer import generate_all_comparisons
+        generate_all_comparisons(project_root)
+
     print("=" * 75)
 
 

@@ -7,6 +7,10 @@ import time
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.training.visualizer import generate_all_comparisons
 
 MODEL_CONFIGS = {
     "fmlp": "fmlp.yaml",
@@ -133,6 +137,7 @@ def main():
             config_file,
             "--device",
             args.device,
+            "--skip-global-plots",
         ]
 
         print("\n" + "=" * 75)
@@ -155,7 +160,13 @@ def main():
             failed.append((model_key, dataset, alpha, exc.returncode))
             print(f"FAIL {label} (exit code {exc.returncode}) after {elapsed:.2f}s", flush=True)
             if not args.continue_on_error:
+                if completed:
+                    generate_all_comparisons(PROJECT_ROOT)
                 raise
+
+    if not args.dry_run and (completed or skipped):
+        print("\nUpdating global comparison tables and visualizations...", flush=True)
+        generate_all_comparisons(PROJECT_ROOT)
 
     total_elapsed = time.perf_counter() - overall_start
     print("\n" + "=" * 75)

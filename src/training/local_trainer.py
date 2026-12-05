@@ -1,8 +1,6 @@
-## Local Client steup 
-
+"""Local client trainer supporting both FedAvg and FedProx."""
 import copy
 import time
-
 import torch
 import torch.nn as nn
 
@@ -10,7 +8,6 @@ try:
     import psutil
     PROCESS = psutil.Process()
 except ImportError:
-    psutil = None
     PROCESS = None
 
 
@@ -21,116 +18,85 @@ def train_local_model(
     local_epochs=3,
     optimizer_name="adam",
     weight_decay=0.0001,
-    device="cpu"
+    device="cpu",
+    proximal_mu=0.0,
 ):
+    if proximal_mu < 0:
+        raise ValueError("proximal_mu must be non-negative.")
+    if local_epochs < 1:
+        raise ValueError("local_epochs must be at least 1.")
 
-    model = copy.deepcopy(global_model)
-    model = model.to(device)
-
+    model = copy.deepcopy(global_model).to(device)
+    # Fixed reference: global parameters at the beginning of this client update.
+    global_parameters = {
+        name: p.detach().clone().to(device)
+        for name, p in global_model.named_parameters()
+    }
     criterion = nn.CrossEntropyLoss()
 
     if optimizer_name.lower() == "adam":
-
         optimizer = torch.optim.Adam(
-            model.parameters(),
-            lr=learning_rate,
-            weight_decay=weight_decay
+            model.parameters(), lr=learning_rate, weight_decay=weight_decay
         )
-
     elif optimizer_name.lower() == "sgd":
-
         optimizer = torch.optim.SGD(
-            model.parameters(),
-            lr=learning_rate,
-            weight_decay=weight_decay
+            model.parameters(), lr=learning_rate, weight_decay=weight_decay
         )
-
     else:
-
-        raise ValueError(
-            f"Unsupported optimizer: {optimizer_name}"
-        )
+        raise ValueError(f"Unsupported optimizer: {optimizer_name}")
 
     start_time = time.perf_counter()
-
-    epoch_losses = []
-    epoch_accuracies = []
-
+    epoch_losses, epoch_accuracies = [], []
     model.train()
 
-    for epoch in range(local_epochs):
-
-        total_loss = 0.0
-        correct = 0
-        total = 0
-
+    for _ in range(local_epochs):
+        total_loss, correct, total = 0.0, 0, 0
         for X, y in train_loader:
-
-            X = X.to(device)
-            y = y.to(device)
-
+            X, y = X.to(device), y.to(device)
             optimizer.zero_grad()
-
             outputs = model(X)
+            classification_loss = criterion(outputs, y)
 
-            loss = criterion(outputs, y)
+            if proximal_mu > 0:
+                proximal_penalty = torch.zeros((), device=device)
+                for name, parameter in model.named_parameters():
+                    proximal_penalty = proximal_penalty + (
+                        parameter - global_parameters[name]
+                    ).pow(2).sum()
+                objective = classification_loss + (
+                    proximal_mu / 2.0
+                ) * proximal_penalty
+            else:
+                objective = classification_loss
 
-            loss.backward()
-
+            objective.backward()
             optimizer.step()
 
-            batch_size = y.size(0)
+            n = y.size(0)
+            # Record CE only, not the proximal penalty, for comparable logs.
+            total_loss += classification_loss.item() * n
+            correct += (outputs.argmax(dim=1) == y).sum().item()
+            total += n
 
-            total_loss += loss.item() * batch_size
+        if total == 0:
+            raise ValueError("Client DataLoader contains no samples.")
+        epoch_losses.append(total_loss / total)
+        epoch_accuracies.append(correct / total)
 
-            predictions = outputs.argmax(dim=1)
-
-            correct += (
-                predictions == y
-            ).sum().item()
-
-            total += batch_size
-
-        epoch_losses.append(
-            total_loss / total
-        )
-
-        epoch_accuracies.append(
-            correct / total
-        )
-
-    training_time = time.perf_counter() - start_time
-
-    cpu_usage = None
-    memory_usage = None
-
-    if PROCESS is not None:
-
-        cpu_usage = PROCESS.cpu_percent(interval=None)
-
-        memory_usage = (
-            PROCESS.memory_info().rss / (1024 ** 2)
-        )
+    elapsed = time.perf_counter() - start_time
+    cpu_usage = PROCESS.cpu_percent(interval=None) if PROCESS else None
+    memory_mb = PROCESS.memory_info().rss / (1024 ** 2) if PROCESS else None
 
     return {
         "state_dict": {
-            key: value.detach().cpu().clone()
-            for key, value in model.state_dict().items()
+            k: v.detach().cpu().clone() for k, v in model.state_dict().items()
         },
-
         "num_samples": len(train_loader.dataset),
-
         "train_loss": epoch_losses[-1],
-
         "train_accuracy": epoch_accuracies[-1],
-
-        "training_time_seconds": training_time,
-
+        "training_time_seconds": elapsed,
         "cpu_usage": cpu_usage,
-
-        "memory_usage_mb": memory_usage,
-
+        "memory_usage_mb": memory_mb,
         "epoch_losses": epoch_losses,
-
-        "epoch_accuracies": epoch_accuracies
+        "epoch_accuracies": epoch_accuracies,
     }

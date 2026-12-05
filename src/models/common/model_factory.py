@@ -1,4 +1,3 @@
-
 from src.models.common.mlp import MLP
 
 
@@ -25,7 +24,8 @@ def create_model(config):
         return FastKAN(
             input_dim=input_dim,
             hidden_dims=hidden_dims,
-            output_dim=output_dim
+            output_dim=output_dim,
+            grid_size=config.get("grid_size", 5)
         )
 
     elif name == "efficientkan":

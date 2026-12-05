@@ -1,0 +1,118 @@
+## the fastkan  architecture 
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class FastKANLayer(nn.Module):
+
+    def __init__(
+        self,
+        input_dim,
+        output_dim,
+        grid_size=5,
+        grid_min=-2.0,
+        grid_max=2.0
+    ):
+        super().__init__()
+
+        self.input_dim = input_dim
+        self.output_dim = output_dim
+
+        self.register_buffer(
+            "centers",
+            torch.linspace(grid_min, grid_max, grid_size)
+        )
+
+        self.log_inv_width = nn.Parameter(
+            torch.zeros(input_dim, grid_size)
+        )
+
+        self.rbf_weight = nn.Parameter(
+            torch.empty(input_dim, grid_size, output_dim)
+        )
+
+        self.base_linear = nn.Linear(input_dim, output_dim)
+        self.norm = nn.LayerNorm(input_dim)
+
+        nn.init.xavier_uniform_(self.rbf_weight)
+
+    def forward(self, x):
+
+        x = self.norm(x)
+
+        delta = x.unsqueeze(-1) - self.centers
+
+        inv_width = torch.exp(
+            self.log_inv_width
+        ).clamp(0.1, 10.0)
+
+        basis = torch.exp(
+            -((delta * inv_width) ** 2)
+        )
+
+        rbf_output = torch.einsum(
+            "...ig,igo->...o",
+            basis,
+            self.rbf_weight
+        )
+
+        base_output = F.silu(
+            self.base_linear(x)
+        )
+
+        return base_output + rbf_output
+
+
+class FastKAN(nn.Module):
+
+    def __init__(
+        self,
+        input_dim=32,
+        hidden_dims=None,
+        output_dim=5,
+        grid_size=5
+    ):
+        super().__init__()
+
+        hidden_dims = hidden_dims or [64]
+
+        dimensions = [
+            input_dim,
+            *hidden_dims
+        ]
+
+        layers = []
+
+        for in_dim, out_dim in zip(
+            dimensions[:-1],
+            dimensions[1:]
+        ):
+
+            layers.append(
+                FastKANLayer(
+                    in_dim,
+                    out_dim,
+                    grid_size=grid_size
+                )
+            )
+
+        self.feature_extractor = nn.Sequential(
+            *layers
+        )
+
+        self.classifier = nn.Linear(
+            dimensions[-1],
+            output_dim
+        )
+
+    def forward(self, x):
+
+        if x.ndim != 2:
+            raise ValueError(
+                f"Expected (batch, features), got {x.shape}"
+            )
+
+        x = self.feature_extractor(x)
+
+        return self.classifier(x)

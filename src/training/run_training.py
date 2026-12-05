@@ -9,6 +9,7 @@ import numpy as np
 import torch
 import yaml
 
+from src.models.common.device import resolve_device
 from src.models.common.model_factory import create_model
 from src.training.dataset_loader import load_federated_data
 from src.training.fedavg import run_fedavg
@@ -87,7 +88,8 @@ def main():
 
     parser.add_argument(
         "--device",
-        default="cpu"
+        default="auto",
+        help="Target compute device: auto (GPU if available, else CPU), cpu, or cuda (default: auto)."
     )
 
     parser.add_argument(
@@ -100,7 +102,7 @@ def main():
 
     dataset = args.dataset
     alpha = args.alpha
-    device = args.device
+    device = resolve_device(args.device)
 
     # --------------------------------------------------
     # 5. Project paths
@@ -176,11 +178,6 @@ def main():
             "FedAvg requires proximal_mu = 0.0."
         )
 
-    if device == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError(
-            "CUDA requested but unavailable."
-        )
-
     # --------------------------------------------------
     # 8. Display experiment configuration
     # --------------------------------------------------
@@ -234,7 +231,8 @@ def main():
         dataset_name=dataset,
         alpha=alpha,
         num_clients=num_clients,
-        batch_size=batch_size
+        batch_size=batch_size,
+        pin_memory=device.startswith("cuda"),
     )
 
     clients = data["clients"]
@@ -258,7 +256,7 @@ def main():
 
     print("\nInitializing Global Model...", flush=True)
 
-    model = create_model(model_cfg)
+    model = create_model(model_cfg, device=device)
 
     total_parameters = sum(
         parameter.numel()

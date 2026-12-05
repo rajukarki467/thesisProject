@@ -4,6 +4,8 @@ import time
 import torch
 import torch.nn as nn
 
+from src.models.common.device import resolve_device
+
 try:
     import psutil
     PROCESS = psutil.Process()
@@ -18,7 +20,7 @@ def train_local_model(
     local_epochs=3,
     optimizer_name="adam",
     weight_decay=0.0001,
-    device="cpu",
+    device="auto",
     proximal_mu=0.0,
 ):
     if proximal_mu < 0:
@@ -26,6 +28,7 @@ def train_local_model(
     if local_epochs < 1:
         raise ValueError("local_epochs must be at least 1.")
 
+    device = resolve_device(device)
     model = copy.deepcopy(global_model).to(device)
     # Fixed reference for FedProx proximal term; skipped under FedAvg (proximal_mu == 0).
     global_parameters = (

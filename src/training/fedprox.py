@@ -16,7 +16,7 @@ def run_fedprox(
     local_epochs=3,
     optimizer_name="adam",
     weight_decay=0.0001,
-    device="cpu",
+    device="auto",
     output_dir="results",
     proximal_mu=0.01,
     test_loader=None,

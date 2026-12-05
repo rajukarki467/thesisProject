@@ -112,7 +112,8 @@ def make_loader(
     X,
     y,
     batch_size=64,
-    shuffle=False
+    shuffle=False,
+    pin_memory=False
 ):
     if batch_size <= 0:
         raise ValueError("batch_size must be greater than zero.")
@@ -127,7 +128,7 @@ def make_loader(
         batch_size=batch_size,
         shuffle=shuffle,
         num_workers=0,
-        pin_memory=False
+        pin_memory=pin_memory
     )
 
 
@@ -135,7 +136,8 @@ def load_federated_data(
     dataset_name,
     alpha,
     num_clients=8,
-    batch_size=64
+    batch_size=64,
+    pin_memory=False
 ):
 
     root = Path("data/partitions") / dataset_name
@@ -158,7 +160,8 @@ def load_federated_data(
             X,
             y,
             batch_size=batch_size,
-            shuffle=True
+            shuffle=True,
+            pin_memory=pin_memory
         )
 
     X_val, y_val = load_npz(
@@ -173,14 +176,16 @@ def load_federated_data(
         X_val,
         y_val,
         batch_size=batch_size,
-        shuffle=False
+        shuffle=False,
+        pin_memory=pin_memory
     )
 
     test_loader = make_loader(
         X_test,
         y_test,
         batch_size=batch_size,
-        shuffle=False
+        shuffle=False,
+        pin_memory=pin_memory
     )
 
     return {

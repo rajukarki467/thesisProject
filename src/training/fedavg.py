@@ -18,7 +18,7 @@ def run_fedavg(
     local_epochs=3,
     optimizer_name="adam",
     weight_decay=0.0001,
-    device="cpu",
+    device="auto",
     output_dir="results",
     test_loader=None,
     comm_config=None,

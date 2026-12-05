@@ -12,6 +12,7 @@ import torch
 import yaml
 from sklearn.metrics import confusion_matrix, f1_score
 
+from src.models.common.device import resolve_device
 from src.models.common.model_factory import create_model
 
 AAMI_CLASSES = ["N", "S", "V", "F", "Q"]
@@ -63,7 +64,7 @@ def generate_experiment_plots(
     output_dir: str | Path,
     eval_model=None,
     eval_loader=None,
-    device="cpu",
+    device="auto",
     title_prefix: str = "",
 ) -> dict:
     """Generate per-experiment PNG plots under `<output_dir>/plots/`."""
@@ -294,7 +295,8 @@ def generate_experiment_plots(
 
     # 5. Confusion matrix on best model
     if eval_model is not None and eval_loader is not None:
-        device_obj = torch.device(device)
+        device_obj = torch.device(resolve_device(device))
+        eval_model = eval_model.to(device_obj)
         eval_model.eval()
         all_preds, all_labels = [], []
         with torch.no_grad():
@@ -317,11 +319,11 @@ def generate_experiment_plots(
     return {"plots_dir": str(plots_dir), "generated_files": [str(g) for g in generated]}
 
 
-def _load_state_dict(path: Path):
+def _load_state_dict(path: Path, device="cpu"):
     try:
-        return torch.load(path, map_location="cpu", weights_only=True)
+        return torch.load(path, map_location=device, weights_only=True)
     except TypeError:
-        return torch.load(path, map_location="cpu")
+        return torch.load(path, map_location=device)
 
 
 def _discover_experiments(results_dir: Path) -> list[dict]:
@@ -365,6 +367,7 @@ def generate_all_comparisons(project_root: str | Path | None = None) -> dict:
     f1_rows = []
     client_summary_rows = []
     val_cache = {}
+    eval_device = torch.device(resolve_device("auto"))
 
     for exp in all_exps:
         ds = exp["dataset"]
@@ -469,11 +472,11 @@ def generate_all_comparisons(project_root: str | Path | None = None) -> dict:
                     )
                 X_val, y_val = val_cache[ds]
                 cfg = yaml.safe_load(cfg_path.read_text())
-                model = create_model(cfg["model"])
-                model.load_state_dict(_load_state_dict(weights_path))
+                model = create_model(cfg["model"], device=eval_device)
+                model.load_state_dict(_load_state_dict(weights_path, eval_device))
                 model.eval()
                 with torch.no_grad():
-                    preds = model(X_val).argmax(dim=1).numpy()
+                    preds = model(X_val.to(eval_device)).argmax(dim=1).cpu().numpy()
                 cm = confusion_matrix(y_val, preds, labels=list(range(len(AAMI_CLASSES))))
                 macro_f1 = float(f1_score(y_val, preds, average="macro", zero_division=0))
 

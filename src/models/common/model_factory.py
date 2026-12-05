@@ -1,7 +1,8 @@
+from src.models.common.device import resolve_device
 from src.models.common.mlp import MLP
 
 
-def create_model(config):
+def create_model(config, device=None):
 
     name = config["name"].lower()
 
@@ -11,7 +12,7 @@ def create_model(config):
 
     if name in ["fmlp", "mlp"]:
 
-        return MLP(
+        model = MLP(
             input_dim=input_dim,
             hidden_dims=hidden_dims,
             output_dim=output_dim
@@ -21,7 +22,7 @@ def create_model(config):
 
         from src.models.common.fastkan import FastKAN
 
-        return FastKAN(
+        model = FastKAN(
             input_dim=input_dim,
             hidden_dims=hidden_dims,
             output_dim=output_dim,
@@ -32,7 +33,7 @@ def create_model(config):
 
         from src.models.common.efficientkan import EfficientKAN
 
-        return EfficientKAN(
+        model = EfficientKAN(
             input_dim=input_dim,
             hidden_dims=hidden_dims,
             output_dim=output_dim,
@@ -46,3 +47,8 @@ def create_model(config):
         raise ValueError(
             f"Unknown model architecture: {name}"
         )
+
+    if device is not None:
+        model = model.to(resolve_device(device))
+
+    return model

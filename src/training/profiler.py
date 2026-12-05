@@ -11,6 +11,8 @@ from dataclasses import asdict, dataclass, field
 import psutil
 import torch
 
+from src.models.common.device import resolve_device
+
 try:
     import pynvml
     _NVML_AVAILABLE = True
@@ -83,13 +85,13 @@ class ClientProfiler:
         self,
         client_id,
         round_id,
-        device="cpu",
+        device="auto",
         gpu_index=0,
         sample_interval=0.1,
     ):
         self.client_id = client_id
         self.round_id = round_id
-        self.device = str(device)
+        self.device = resolve_device(device)
         self.gpu_index = gpu_index
         self.sample_interval = sample_interval
         self._samples = []
@@ -188,8 +190,8 @@ class DevicePowerConfig:
     rx_power_watts: float = 1.2
 
     @classmethod
-    def from_config(cls, power_cfg=None, device="cpu"):
-        is_cuda = str(device).startswith("cuda")
+    def from_config(cls, power_cfg=None, device="auto"):
+        is_cuda = resolve_device(device).startswith("cuda")
         defaults = {
             "idle_power_watts": 3.0 if is_cuda else 1.5,
             "max_compute_power_watts": 15.0 if is_cuda else 6.5,
@@ -208,7 +210,7 @@ def simulate_client_power(
     training_time_seconds: float,
     upload_time_seconds: float,
     download_time_seconds: float,
-    device: str = "cpu",
+    device: str = "auto",
     power_config: DevicePowerConfig | None = None,
 ) -> dict:
     """
@@ -218,9 +220,10 @@ def simulate_client_power(
     edge-device power envelope (`DevicePowerConfig`). When real NVML GPU power is
     sampled on CUDA, those readings are also preserved alongside simulated figures.
     """
+    device = resolve_device(device)
     cfg = power_config or DevicePowerConfig.from_config(device=device)
 
-    is_cuda = str(device).startswith("cuda")
+    is_cuda = device.startswith("cuda")
     if is_cuda and "gpu_util_pct_avg" in profiler_metrics:
         utilization = min(1.0, max(0.15, profiler_metrics["gpu_util_pct_avg"] / 100.0))
     else:

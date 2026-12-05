@@ -10,6 +10,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from src.models.common.device import resolve_device
 from src.training.visualizer import generate_all_comparisons
 
 MODEL_CONFIGS = {
@@ -60,9 +61,9 @@ def parse_args():
     )
     parser.add_argument(
         "--device",
-        default="cpu",
-        choices=["cpu", "cuda"],
-        help="Target compute device (default: cpu).",
+        default="auto",
+        choices=["auto", "cpu", "cuda"],
+        help="Target compute device (default: auto, uses cuda if available else cpu).",
     )
     parser.add_argument(
         "--skip-existing",
@@ -98,6 +99,7 @@ def expected_metadata_path(dataset: str, model_key: str, alpha: float) -> Path:
 
 def main():
     args = parse_args()
+    selected_device = resolve_device(args.device)
 
     runs = [
         (model_key, dataset, alpha)
@@ -113,7 +115,7 @@ def main():
     failed = []
 
     print("=" * 75)
-    print(f"SEQUENTIAL FEDERATED TRAINING RUNNER ({total_runs} runs)")
+    print(f"SEQUENTIAL FEDERATED TRAINING RUNNER ({total_runs} runs) | device={selected_device}")
     print("=" * 75)
 
     for idx, (model_key, dataset, alpha) in enumerate(runs, start=1):
@@ -136,7 +138,7 @@ def main():
             "--model-config",
             config_file,
             "--device",
-            args.device,
+            selected_device,
             "--skip-global-plots",
         ]
 

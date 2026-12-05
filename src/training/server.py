@@ -10,6 +10,7 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
+from src.models.common.device import resolve_device
 from src.training.aggregation import fedavg_aggregate
 from src.training.local_trainer import train_local_model
 from src.training.profiler import (
@@ -189,7 +190,7 @@ class FederatedServer:
         local_epochs: int = 3,
         optimizer_name: str = "adam",
         weight_decay: float = 0.0001,
-        device: str = "cpu",
+        device: str = "auto",
         output_dir: str | Path = "results",
         test_loader=None,
         comm_config: dict | None = None,
@@ -206,7 +207,7 @@ class FederatedServer:
         if num_rounds < 1 or not clients:
             raise ValueError("num_rounds and client collection must be non-empty.")
 
-        self.device = torch.device(device)
+        self.device = torch.device(resolve_device(device))
         self.model = model.to(self.device)
         self.client_eval_model = copy.deepcopy(model).to(self.device)
         self.clients = clients
@@ -781,7 +782,7 @@ def run_federated_training(
     local_epochs=3,
     optimizer_name="adam",
     weight_decay=0.0001,
-    device="cpu",
+    device="auto",
     output_dir="results",
     test_loader=None,
     comm_config=None,

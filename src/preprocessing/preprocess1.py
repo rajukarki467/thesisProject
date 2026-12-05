@@ -110,6 +110,123 @@ def match_rpeaks_to_annotations(
     return matched_peaks, matched_symbols, unmatched_peaks
 
 
+def compare_annotations_on_signal(
+    ecg_signal,
+    reference_peaks,
+    reference_symbols,
+    detected_peaks,
+    fs=360,
+    tolerance_seconds=0.15,
+):
+    """
+    Compare MIT-BIH reference annotations (standard) against Pan-Tompkins
+    detected R-peaks by annotation symbol/AAMI class and signal amplitude.
+    """
+    ecg_signal = np.asarray(ecg_signal, dtype=float).squeeze()
+    ref_peaks = np.asarray(reference_peaks, dtype=int)
+    ref_symbols = np.asarray(reference_symbols)
+    det_peaks = np.asarray(detected_peaks, dtype=int)
+
+    aami_mask = np.array([s in SYMBOL_TO_AAMI for s in ref_symbols], dtype=bool)
+    aami_ref_peaks = ref_peaks[aami_mask]
+    aami_ref_symbols = ref_symbols[aami_mask]
+
+    tolerance = int(tolerance_seconds * fs)
+    possible = []
+    for d_idx, d_peak in enumerate(det_peaks):
+        dists = np.abs(aami_ref_peaks - d_peak)
+        for r_idx in np.where(dists <= tolerance)[0]:
+            possible.append((int(dists[r_idx]), d_idx, int(r_idx)))
+    possible.sort(key=lambda item: item[0])
+
+    used_d, used_r = set(), set()
+    beat_rows = []
+    for dist, d_idx, r_idx in possible:
+        if d_idx in used_d or r_idx in used_r:
+            continue
+        used_d.add(d_idx)
+        used_r.add(r_idx)
+        ref_p = int(aami_ref_peaks[r_idx])
+        det_p = int(det_peaks[d_idx])
+        sym = str(aami_ref_symbols[r_idx])
+        ref_amp = float(ecg_signal[ref_p]) if 0 <= ref_p < len(ecg_signal) else np.nan
+        det_amp = float(ecg_signal[det_p]) if 0 <= det_p < len(ecg_signal) else np.nan
+        beat_rows.append(
+            {
+                "reference_peak": ref_p,
+                "detected_peak": det_p,
+                "symbol": sym,
+                "aami_class": SYMBOL_TO_AAMI[sym],
+                "matched": True,
+                "offset_samples": det_p - ref_p,
+                "abs_offset_ms": abs(det_p - ref_p) * 1000.0 / fs,
+                "reference_signal_val": ref_amp,
+                "detected_signal_val": det_amp,
+                "signal_val_diff": det_amp - ref_amp,
+            }
+        )
+
+    for r_idx, (ref_p, sym) in enumerate(zip(aami_ref_peaks, aami_ref_symbols)):
+        if r_idx in used_r:
+            continue
+        ref_p = int(ref_p)
+        sym = str(sym)
+        ref_amp = float(ecg_signal[ref_p]) if 0 <= ref_p < len(ecg_signal) else np.nan
+        beat_rows.append(
+            {
+                "reference_peak": ref_p,
+                "detected_peak": -1,
+                "symbol": sym,
+                "aami_class": SYMBOL_TO_AAMI[sym],
+                "matched": False,
+                "offset_samples": np.nan,
+                "abs_offset_ms": np.nan,
+                "reference_signal_val": ref_amp,
+                "detected_signal_val": np.nan,
+                "signal_val_diff": np.nan,
+            }
+        )
+
+    unmatched_detected = np.asarray(
+        [int(p) for idx, p in enumerate(det_peaks) if idx not in used_d],
+        dtype=int,
+    )
+
+    class_summary = {}
+    for cls in ("N", "S", "V", "F", "Q"):
+        cls_rows = [r for r in beat_rows if r["aami_class"] == cls]
+        matched_rows = [r for r in cls_rows if r["matched"]]
+        total_ref = len(cls_rows)
+        n_matched = len(matched_rows)
+        class_summary[cls] = {
+            "reference_count": total_ref,
+            "pantomkins_matched": n_matched,
+            "missed_count": total_ref - n_matched,
+            "detection_rate_pct": (100.0 * n_matched / total_ref) if total_ref else np.nan,
+            "mean_abs_offset_ms": (
+                float(np.mean([r["abs_offset_ms"] for r in matched_rows]))
+                if matched_rows
+                else np.nan
+            ),
+            "mean_abs_signal_diff": (
+                float(np.mean([abs(r["signal_val_diff"]) for r in matched_rows]))
+                if matched_rows
+                else np.nan
+            ),
+        }
+
+    return {
+        "beat_comparisons": beat_rows,
+        "unmatched_detected_peaks": unmatched_detected,
+        "class_summary": class_summary,
+        "total_reference_aami": len(aami_ref_peaks),
+        "total_detected": len(det_peaks),
+        "total_matched": len(used_r),
+        "false_positives": len(unmatched_detected),
+        "false_negatives": len(aami_ref_peaks) - len(used_r),
+    }
+
+
 def preprocess_record(
     record_path,
     fs=360,

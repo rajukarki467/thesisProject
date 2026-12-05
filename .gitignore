@@ -1,5 +1,5 @@
 # ============================================================
-# Thesis Project - Resource-Adaptive Federated KAN
+# Resource-Adaptive Federated KAN
 # ============================================================
 
 # ============================================================
@@ -33,9 +33,6 @@ share/python-wheels/
 .ipynb_checkpoints/
 *.nbconvert.ipynb
 
-# Jupyter temporary files
-*.ipynb_checkpoints
-
 # ============================================================
 # ENVIRONMENT / SECRETS
 # ============================================================
@@ -44,7 +41,6 @@ share/python-wheels/
 .env.*
 !.env.example
 
-# Local configuration
 config.local.yaml
 config.local.yml
 config.local.json
@@ -53,29 +49,25 @@ config.local.json
 # MIT-BIH / ECG DATASET
 # ============================================================
 
-# IMPORTANT:
 # Raw ECG dataset should NOT be committed to GitHub
-data/raw/*
-!data/raw/.gitkeep
+data/mitbih/*
+!data/mitbih/.gitkeep
 
-# Processed ECG data
+# Processed & exploratory ECG data
 data/processed/*
 !data/processed/.gitkeep
+
+data/pantomkinsprocessed/*
+!data/pantomkinsprocessed/.gitkeep
+
+data/processes/*
+!data/processes/.gitkeep
 
 # Client partitions
 data/partitions/*
 !data/partitions/.gitkeep
 
-# Additional partition directories
-data/alpha_0.1/*
-data/alpha_0.5/*
-data/alpha_1.0/*
-
-!data/alpha_0.1/.gitkeep
-!data/alpha_0.5/.gitkeep
-!data/alpha_1.0/.gitkeep
-
-# ECG / WFDB generated files
+# ECG / WFDB waveform & annotation files
 *.dat
 *.hea
 *.atr
@@ -86,20 +78,13 @@ data/alpha_1.0/*
 # MACHINE LEARNING DATA / ARTIFACTS
 # ============================================================
 
-# NumPy
 *.npy
 *.npz
-
-# Pickle / serialized datasets
 *.pkl
 *.pickle
 *.joblib
-
-# HDF5
 *.h5
 *.hdf5
-
-# Parquet
 *.parquet
 
 # ============================================================
@@ -112,7 +97,7 @@ data/alpha_1.0/*
 *.onnx
 *.safetensors
 
-# Model Checkpoints (anchor to root to avoid ignoring src/models/)
+# Anchor to root to avoid ignoring src/models/
 /checkpoints/
 /models/
 /saved_models/
@@ -120,65 +105,20 @@ data/alpha_1.0/*
 !src/models/
 
 # ============================================================
-# RL / PPO / STABLE-BASELINES3
-# ============================================================
-
-ppo_logs/
-rl_logs/
-vec_normalize.pkl
-
-# Stable-Baselines3 checkpoints
-*.zip
-
-# NOTE:
-# This also ignores archives such as .zip datasets.
-# If you later need to commit a specific ZIP, use git add -f.
-
-# ============================================================
-# EXPERIMENT OUTPUTS
-# ============================================================
-
-results/runs/
-results/checkpoints/
-results/experiments/
-results/plots/
-results/tables/
-
-# Keep directory structure
-!results/
-!results/.gitkeep
-!results/logs/
-!results/logs/.gitkeep
-
-# ============================================================
-# LOGS
+# LOGS & EXPERIMENT MONITORING
 # ============================================================
 
 *.log
-
-logs/
-results/logs/*
-
-!results/logs/
-!results/logs/.gitkeep
-
-# ============================================================
-# TENSORBOARD
-# ============================================================
+/logs/
 
 runs/
 tensorboard/
 events.out.tfevents.*
-
-# ============================================================
-# WEIGHTS & BIASES
-# ============================================================
-
 wandb/
 .wandb/
 
 # ============================================================
-# EXPERIMENT / TEMPORARY FILES
+# CACHE / TESTING
 # ============================================================
 
 .cache/
@@ -199,24 +139,17 @@ htmlcov/
 .vscode/
 .idea/
 *.iml
-
-# VS Code local history
 .history/
 
 # ============================================================
 # OPERATING SYSTEM
 # ============================================================
 
-# Windows
 Thumbs.db
 Desktop.ini
-
-# macOS
 .DS_Store
 .AppleDouble
 .LSOverride
-
-# Linux
 *~
 .directory
 
@@ -230,18 +163,14 @@ Desktop.ini
 *.nvcc
 
 # ============================================================
-# DOCUMENTATION BUILD
+# DOCUMENTATION / LATEX
 # ============================================================
 
 docs/_build/
 _site/
-
-# ============================================================
-# LATEX
-# ============================================================
+_build/
 
 *.aux
-*.log
 *.out
 *.toc
 *.lof
@@ -255,11 +184,8 @@ _site/
 *.snm
 *.vrb
 
-# LaTeX temporary directories
-_build/
-
 # ============================================================
-# LARGE ARCHIVES
+# LARGE ARCHIVES & LOCAL DATABASES
 # ============================================================
 
 *.zip
@@ -269,25 +195,16 @@ _build/
 *.7z
 *.rar
 
-# ============================================================
-# DATABASE / LOCAL STORAGE
-# ============================================================
-
 *.db
 *.sqlite
 *.sqlite3
 
 # ============================================================
-# PROFILING / PERFORMANCE
+# PROFILING / TEMPORARY FILES
 # ============================================================
 
 *.prof
 *.profraw
-
-# ============================================================
-# SYSTEM / TEMPORARY FILES
-# ============================================================
-
 *.tmp
 *.temp
 *.swp
@@ -303,15 +220,10 @@ scratch/
 tmp/
 temp/
 
-# ============================================================
-# KEEP IMPORTANT EMPTY DIRECTORIES
-# ============================================================
-
 !data/
-!data/raw/
+!data/mitbih/
 !data/processed/
+!data/pantomkinsprocessed/
+!data/processes/
 !data/partitions/
-
 !results/
-!results/logs/.git_old/
-.git_old/

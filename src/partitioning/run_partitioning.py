@@ -218,10 +218,14 @@ def main() -> None:
     if reference_name not in datasets:
         raise ValueError(f"Unknown mapping_reference_dataset: {reference_name}")
     reference = datasets[reference_name]
-    histograms = calculate_patient_histograms(
-        reference["y"], reference["record_ids"], splits["train"],
-        class_count, paired_records,
-    )
+    histograms_by_method = {
+        method: calculate_patient_histograms(
+            ds["y"], ds["record_ids"], splits["train"],
+            class_count, paired_records,
+        )
+        for method, ds in datasets.items()
+    }
+    histograms = histograms_by_method[reference_name]
     patient_to_records = build_patient_to_records(splits["train"], paired_records)
 
     for alpha in cfg["federated"]["dirichlet_alphas"]:
@@ -247,21 +251,19 @@ def main() -> None:
             for client, records in sorted(client_records.items()):
                 save_npz_subset(dataset, records, method_dir / f"client_{client}.npz")
 
-            # For the reference method, these statistics correspond exactly to
-            # the histograms used by the grouped Dirichlet allocation.
-            if method == reference_name:
-                if cfg["analysis"].get("print_client_distributions", True):
-                    print_client_distributions(assignment, histograms, class_names)
-                if cfg["analysis"].get("save_client_class_csv", True):
-                    save_client_class_csv(
-                        assignment, histograms, class_names,
-                        method_dir / "client_class_distribution.csv",
-                    )
-                if cfg["analysis"].get("save_heterogeneity_csv", True):
-                    save_heterogeneity_csv(
-                        assignment, histograms, class_names,
-                        method_dir / "client_heterogeneity.csv",
-                    )
+            method_hist = histograms_by_method[method]
+            if method == reference_name and cfg["analysis"].get("print_client_distributions", True):
+                print_client_distributions(assignment, method_hist, class_names)
+            if cfg["analysis"].get("save_client_class_csv", True):
+                save_client_class_csv(
+                    assignment, method_hist, class_names,
+                    method_dir / "client_class_distribution.csv",
+                )
+            if cfg["analysis"].get("save_heterogeneity_csv", True):
+                save_heterogeneity_csv(
+                    assignment, method_hist, class_names,
+                    method_dir / "client_heterogeneity.csv",
+                )
 
     print("\n" + "=" * 65)
     print("PARTITIONING COMPLETED")

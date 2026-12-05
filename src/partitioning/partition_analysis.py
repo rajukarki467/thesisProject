@@ -20,8 +20,9 @@ def save_record_class_csv(
     with output_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(["record_id", *class_names, "total"])
-        for record in sorted({normalize_record_id(x) for x in record_ids}):
-            mask = np.array([normalize_record_id(x) == record for x in record_ids])
+        norm_ids = np.asarray([normalize_record_id(x) for x in record_ids], dtype=str)
+        for record in sorted(set(norm_ids.tolist())):
+            mask = norm_ids == record
             counts = np.bincount(y[mask].astype(int), minlength=len(class_names))[:len(class_names)]
             writer.writerow([record, *counts.tolist(), int(counts.sum())])
 

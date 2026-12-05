@@ -1,0 +1,18 @@
+{
+  "algorithm": "fedprox",
+  "proximal_mu": 0.01,
+  "num_rounds": 15,
+  "learning_rate": 0.001,
+  "local_epochs": 3,
+  "optimizer": "adam",
+  "weight_decay": 0.0001,
+  "num_clients": 8,
+  "best_validation_accuracy": 0.6847317913385826,
+  "best_round": 15,
+  "total_training_time_seconds": 198.54154439599915,
+  "test_metrics": {
+    "loss": 0.9007671056613681,
+    "accuracy": 0.7951111340312517,
+    "samples": 19391
+  }
+}

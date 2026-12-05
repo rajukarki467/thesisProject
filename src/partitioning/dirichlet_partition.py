@@ -15,13 +15,13 @@ def calculate_patient_histograms(
 ) -> dict[str, np.ndarray]:
     histograms: dict[str, np.ndarray] = {}
     train_set = {normalize_record_id(r) for r in train_records}
+    norm_ids = np.asarray([normalize_record_id(x) for x in record_ids], dtype=str)
 
-    for record in np.unique(record_ids):
-        record = normalize_record_id(record)
+    for record in np.unique(norm_ids):
         if record not in train_set:
             continue
         patient = get_patient_id(record, paired_records)
-        mask = np.array([normalize_record_id(x) == record for x in record_ids])
+        mask = norm_ids == record
         counts = np.bincount(y[mask].astype(int), minlength=class_count)[:class_count]
         histograms.setdefault(patient, np.zeros(class_count, dtype=np.int64))
         histograms[patient] += counts

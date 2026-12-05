@@ -28,6 +28,27 @@ def _safe_read_csv(path: Path) -> pd.DataFrame | None:
     return None
 
 
+def save_confusion_matrix_csv(
+    cm: np.ndarray | list[list[int]],
+    out_path: str | Path,
+    labels: list[str] | tuple[str, ...] = AAMI_CLASSES,
+) -> Path:
+    """Persist a labeled confusion matrix to CSV."""
+    cm_arr = np.asarray(cm, dtype=int)
+    n_classes = cm_arr.shape[0]
+    class_labels = (
+        list(labels[:n_classes])
+        if n_classes <= len(labels)
+        else [str(i) for i in range(n_classes)]
+    )
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    df_cm = pd.DataFrame(cm_arr, index=class_labels, columns=class_labels)
+    df_cm.index.name = "true\\pred"
+    df_cm.to_csv(out_path)
+    return out_path
+
+
 def _plot_confusion_matrix(cm: np.ndarray, title: str, out_path: Path):
     fig, ax = plt.subplots(figsize=(6, 5))
     im = ax.imshow(cm, interpolation="nearest", cmap="Blues")

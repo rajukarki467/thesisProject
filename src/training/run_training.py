@@ -384,10 +384,18 @@ def main():
             f"Test Loss / Accuracy     : "
             f"{tm['loss']:.4f} / {tm['accuracy']:.4f}"
         )
+    if metadata.get("f1_macro") is not None:
+        print(
+            f"Macro / Weighted F1      : "
+            f"{metadata['f1_macro']:.4f} / {metadata['f1_weighted']:.4f} "
+            f"({metadata.get('confusion_matrix_split', 'eval')})"
+        )
 
     print("\nSaved Results")
     print("-" * 75)
     print(f"Output Directory: {output_dir}")
+    print(f"Confusion Matrix: {output_dir / 'logs' / 'confusion_matrix.csv'}")
+    print(f"CM Plot         : {output_dir / 'plots' / 'confusion_matrix.png'}")
     print(f"Plots Directory : {output_dir / 'plots'}")
 
     if not args.skip_global_plots:

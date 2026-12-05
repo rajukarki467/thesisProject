@@ -7,8 +7,10 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn as nn
+from sklearn.metrics import confusion_matrix, precision_recall_fscore_support
 
 from src.models.common.device import resolve_device
 from src.training.aggregation import fedavg_aggregate
@@ -21,7 +23,11 @@ from src.training.profiler import (
     net_transfer_seconds,
     simulate_client_power,
 )
-from src.training.visualizer import generate_experiment_plots
+from src.training.visualizer import (
+    AAMI_CLASSES,
+    generate_experiment_plots,
+    save_confusion_matrix_csv,
+)
 
 
 def count_parameters(model: nn.Module) -> int:
@@ -34,7 +40,12 @@ def serialized_model_size(model: nn.Module) -> int:
     return model_size_bytes(model.state_dict())
 
 
-def evaluate_model(model: nn.Module, loader, device) -> dict:
+def evaluate_model(
+    model: nn.Module,
+    loader,
+    device,
+    include_confusion_matrix: bool = False,
+) -> dict:
     """Evaluate classification loss, accuracy, and inference latency on a DataLoader."""
     model.eval()
     criterion = nn.CrossEntropyLoss()
@@ -45,6 +56,8 @@ def evaluate_model(model: nn.Module, loader, device) -> dict:
     correct = 0
     total = 0
     num_batches = 0
+    all_preds = [] if include_confusion_matrix else None
+    all_targets = [] if include_confusion_matrix else None
 
     if use_cuda:
         torch.cuda.synchronize(device_obj)
@@ -56,12 +69,17 @@ def evaluate_model(model: nn.Module, loader, device) -> dict:
             y = y.to(device_obj)
             logits = model(X)
             loss = criterion(logits, y)
+            preds = logits.argmax(dim=1)
 
             batch_size = y.size(0)
             loss_sum += loss.item() * batch_size
-            correct += (logits.argmax(dim=1) == y).sum().item()
+            correct += (preds == y).sum().item()
             total += batch_size
             num_batches += 1
+
+            if include_confusion_matrix:
+                all_preds.append(preds.cpu().numpy())
+                all_targets.append(y.cpu().numpy())
 
     if use_cuda:
         torch.cuda.synchronize(device_obj)
@@ -70,7 +88,7 @@ def evaluate_model(model: nn.Module, loader, device) -> dict:
     if total == 0:
         raise ValueError("Evaluation loader contains no samples.")
 
-    return {
+    metrics = {
         "loss": loss_sum / total,
         "accuracy": correct / total,
         "samples": total,
@@ -78,6 +96,40 @@ def evaluate_model(model: nn.Module, loader, device) -> dict:
         "inference_latency_ms": (eval_seconds * 1000.0) / total,
         "inference_latency_batch_ms": (eval_seconds * 1000.0) / max(num_batches, 1),
     }
+
+    if include_confusion_matrix:
+        y_true = np.concatenate(all_targets)
+        y_pred = np.concatenate(all_preds)
+        label_ids = list(range(len(AAMI_CLASSES)))
+        cm = confusion_matrix(y_true, y_pred, labels=label_ids)
+        prec_macro, rec_macro, f1_macro, _ = precision_recall_fscore_support(
+            y_true, y_pred, labels=label_ids, average="macro", zero_division=0
+        )
+        _, _, f1_weighted, _ = precision_recall_fscore_support(
+            y_true, y_pred, labels=label_ids, average="weighted", zero_division=0
+        )
+        metrics.update(
+            {
+                "precision_macro": float(prec_macro),
+                "recall_macro": float(rec_macro),
+                "f1_macro": float(f1_macro),
+                "f1_weighted": float(f1_weighted),
+                "confusion_matrix_labels": list(AAMI_CLASSES),
+                "confusion_matrix": cm.tolist(),
+            }
+        )
+
+    return metrics
+
+
+def _format_confusion_matrix(cm: list[list[int]], labels: list[str]) -> str:
+    """Format a labeled confusion matrix as an aligned text table."""
+    col_w = max(6, max((len(str(v)) for row in cm for v in row), default=1) + 1)
+    header = f"{'true\\pred':>9s} " + " ".join(f"{lbl:>{col_w}s}" for lbl in labels)
+    lines = [header]
+    for lbl, row in zip(labels, cm):
+        lines.append(f"{lbl:>9s} " + " ".join(f"{int(val):>{col_w}d}" for val in row))
+    return "\n".join(lines)
 
 
 def write_csv(path, rows):
@@ -683,22 +735,32 @@ class FederatedServer:
         else:
             eval_model.load_state_dict(self.model.state_dict())
 
-        best_val_eval = evaluate_model(eval_model, self.validation_loader, self.device)
+        best_val_eval = evaluate_model(
+            eval_model,
+            self.validation_loader,
+            self.device,
+            include_confusion_matrix=True,
+        )
         test_metrics = None
         if self.test_loader is not None:
-            test_metrics = evaluate_model(eval_model, self.test_loader, self.device)
+            test_metrics = evaluate_model(
+                eval_model,
+                self.test_loader,
+                self.device,
+                include_confusion_matrix=True,
+            )
             write_json(self.log_dir / "test_metrics.json", test_metrics)
 
-        inference_latency_ms = (
-            test_metrics["inference_latency_ms"]
-            if test_metrics is not None
-            else best_val_eval["inference_latency_ms"]
+        eval_summary = test_metrics if test_metrics is not None else best_val_eval
+        eval_split = "test" if test_metrics is not None else "validation"
+        cm_path = save_confusion_matrix_csv(
+            eval_summary["confusion_matrix"],
+            self.log_dir / "confusion_matrix.csv",
+            labels=eval_summary["confusion_matrix_labels"],
         )
-        inference_latency_batch_ms = (
-            test_metrics["inference_latency_batch_ms"]
-            if test_metrics is not None
-            else best_val_eval["inference_latency_batch_ms"]
-        )
+
+        inference_latency_ms = eval_summary["inference_latency_ms"]
+        inference_latency_batch_ms = eval_summary["inference_latency_batch_ms"]
 
         mean_power_overall = (
             sum(r["simulated_avg_power_watts"] for r in client_records) / len(client_records)
@@ -734,6 +796,13 @@ class FederatedServer:
             "best_validation_accuracy": best_validation_accuracy,
             "best_validation_loss": best_validation_loss,
             "best_round": best_round,
+            "f1_macro": eval_summary["f1_macro"],
+            "f1_weighted": eval_summary["f1_weighted"],
+            "precision_macro": eval_summary["precision_macro"],
+            "recall_macro": eval_summary["recall_macro"],
+            "confusion_matrix_split": eval_split,
+            "confusion_matrix_labels": eval_summary["confusion_matrix_labels"],
+            "confusion_matrix": eval_summary["confusion_matrix"],
             "test_metrics": test_metrics,
             "hardware_profile": hardware_profile,
         }
@@ -756,6 +825,18 @@ class FederatedServer:
             f"Total sim energy    : {cumulative_energy_joules:.2f} J "
             f"({cumulative_energy_joules / 3600.0:.6f} Wh)"
         )
+        print(
+            f"Macro / Weighted F1 ({eval_split}): "
+            f"{eval_summary['f1_macro']:.4f} / {eval_summary['f1_weighted']:.4f}"
+        )
+        print(f"\nConfusion Matrix ({eval_split}):")
+        print(
+            _format_confusion_matrix(
+                eval_summary["confusion_matrix"],
+                eval_summary["confusion_matrix_labels"],
+            )
+        )
+        print(f"Confusion Matrix CSV: {cm_path}")
         print(f"Plots saved to      : {plot_info['plots_dir']}")
 
         return {

@@ -214,7 +214,8 @@ def main():
         f"Local Epochs         : "
         f"{training.get('local_epochs', exp.get('local_epochs', 3))}"
     )
-    print(f"Batch Size           : {training['batch_size']}")
+    batch_size = training.get("batch_size", exp.get("batch_size", 32))
+    print(f"Batch Size           : {batch_size}")
     print(f"Weight Decay         : {training.get('weight_decay', 0.0001)}")
 
     # --------------------------------------------------
@@ -227,7 +228,7 @@ def main():
         dataset_name=dataset,
         alpha=alpha,
         num_clients=num_clients,
-        batch_size=training["batch_size"]
+        batch_size=batch_size
     )
 
     clients = data["clients"]
@@ -297,7 +298,11 @@ def main():
         "optimizer_name": training["optimizer"],
         "weight_decay": training.get("weight_decay", 0.0001),
         "device": device,
-        "output_dir": output_dir
+        "output_dir": output_dir,
+        "test_loader": test_loader,
+        "comm_config": config.get("communication"),
+        "monitoring_config": config.get("monitoring"),
+        "early_stopping_config": training.get("early_stopping"),
     }
 
     # --------------------------------------------------
@@ -313,7 +318,6 @@ def main():
         results = run_fedprox(
             **common,
             proximal_mu=proximal_mu,
-            test_loader=test_loader
         )
 
     else:
@@ -346,9 +350,36 @@ def main():
     print("-" * 75)
 
     print(
-        f"Best Validation Accuracy: "
-        f"{metadata['best_validation_accuracy']:.4f}"
+        f"Best Validation Accuracy : "
+        f"{metadata['best_validation_accuracy']:.4f} "
+        f"(Round {metadata.get('best_round')})"
     )
+    print(
+        f"Best Validation Loss     : "
+        f"{metadata['best_validation_loss']:.4f}"
+    )
+    print(
+        f"Total Communication (MB) : "
+        f"{metadata['total_communication_mb']:.4f}"
+    )
+    print(
+        f"Mean Client Power (W)    : "
+        f"{metadata['mean_client_power_watts']:.2f}"
+    )
+    print(
+        f"Total Sim Energy (J)     : "
+        f"{metadata['total_energy_joules']:.2f}"
+    )
+    print(
+        f"Inference Latency (ms)   : "
+        f"{metadata['inference_latency_ms']:.4f}"
+    )
+    if metadata.get("test_metrics"):
+        tm = metadata["test_metrics"]
+        print(
+            f"Test Loss / Accuracy     : "
+            f"{tm['loss']:.4f} / {tm['accuracy']:.4f}"
+        )
 
     print("\nSaved Results")
     print("-" * 75)

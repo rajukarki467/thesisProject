@@ -1,0 +1,744 @@
+"""Federated learning server orchestrating FedAvg/FedProx rounds and full telemetry."""
+
+import copy
+import csv
+import json
+import time
+from collections import defaultdict
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+
+from src.training.aggregation import fedavg_aggregate
+from src.training.local_trainer import train_local_model
+from src.training.profiler import (
+    ClientProfiler,
+    DevicePowerConfig,
+    HardwareProfile,
+    model_size_bytes,
+    net_transfer_seconds,
+    simulate_client_power,
+)
+
+
+def count_parameters(model: nn.Module) -> int:
+    """Return total number of parameters in a PyTorch model."""
+    return sum(parameter.numel() for parameter in model.parameters())
+
+
+def serialized_model_size(model: nn.Module) -> int:
+    """Return serialized size (bytes) of the model state_dict."""
+    return model_size_bytes(model.state_dict())
+
+
+def evaluate_model(model: nn.Module, loader, device) -> dict:
+    """Evaluate classification loss, accuracy, and inference latency on a DataLoader."""
+    model.eval()
+    criterion = nn.CrossEntropyLoss()
+    device_obj = torch.device(device)
+    use_cuda = device_obj.type == "cuda" and torch.cuda.is_available()
+
+    loss_sum = 0.0
+    correct = 0
+    total = 0
+    num_batches = 0
+
+    if use_cuda:
+        torch.cuda.synchronize(device_obj)
+    eval_start = time.perf_counter()
+
+    with torch.no_grad():
+        for X, y in loader:
+            X = X.to(device_obj)
+            y = y.to(device_obj)
+            logits = model(X)
+            loss = criterion(logits, y)
+
+            batch_size = y.size(0)
+            loss_sum += loss.item() * batch_size
+            correct += (logits.argmax(dim=1) == y).sum().item()
+            total += batch_size
+            num_batches += 1
+
+    if use_cuda:
+        torch.cuda.synchronize(device_obj)
+    eval_seconds = max(time.perf_counter() - eval_start, 0.0)
+
+    if total == 0:
+        raise ValueError("Evaluation loader contains no samples.")
+
+    return {
+        "loss": loss_sum / total,
+        "accuracy": correct / total,
+        "samples": total,
+        "eval_time_seconds": eval_seconds,
+        "inference_latency_ms": (eval_seconds * 1000.0) / total,
+        "inference_latency_batch_ms": (eval_seconds * 1000.0) / max(num_batches, 1),
+    }
+
+
+def write_csv(path, rows):
+    """Write a list of dict rows to CSV, creating parent directories if needed."""
+    if not rows:
+        return
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = list(dict.fromkeys(k for row in rows for k in row.keys()))
+    with path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def write_json(path, payload):
+    """Write a JSON-serializable object to disk."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as handle:
+        json.dump(payload, handle, indent=2)
+
+
+def _load_state_dict(checkpoint_path: Path, device):
+    try:
+        return torch.load(checkpoint_path, map_location=device, weights_only=True)
+    except TypeError:
+        return torch.load(checkpoint_path, map_location=device)
+
+
+def _build_client_summary(client_records: list[dict]) -> list[dict]:
+    """Aggregate per-client averages and totals across all completed rounds."""
+    grouped = defaultdict(list)
+    for row in client_records:
+        grouped[row["client_id"]].append(row)
+
+    summary_rows = []
+    for client_id in sorted(grouped.keys()):
+        rows = grouped[client_id]
+        n = len(rows)
+        last = rows[-1]
+        summary_rows.append(
+            {
+                "client_id": client_id,
+                "rounds_participated": n,
+                "num_samples": last["num_samples"],
+                "avg_train_loss": sum(r["train_loss"] for r in rows) / n,
+                "final_train_loss": last["train_loss"],
+                "avg_train_accuracy": sum(r["train_accuracy"] for r in rows) / n,
+                "final_train_accuracy": last["train_accuracy"],
+                "avg_validation_loss": sum(r["validation_loss"] for r in rows) / n,
+                "final_validation_loss": last["validation_loss"],
+                "avg_validation_accuracy": sum(r["validation_accuracy"] for r in rows) / n,
+                "final_validation_accuracy": last["validation_accuracy"],
+                "total_training_time_seconds": sum(r["training_time_seconds"] for r in rows),
+                "avg_training_time_seconds": sum(r["training_time_seconds"] for r in rows) / n,
+                "total_comm_bytes": sum(r["total_comm_bytes"] for r in rows),
+                "total_comm_mb": sum(r["total_comm_mb"] for r in rows),
+                "avg_communication_latency_seconds": (
+                    sum(r["communication_latency_seconds"] for r in rows) / n
+                ),
+                "avg_total_client_latency_seconds": (
+                    sum(r["total_client_latency_seconds"] for r in rows) / n
+                ),
+                "avg_simulated_power_watts": (
+                    sum(r["simulated_avg_power_watts"] for r in rows) / n
+                ),
+                "peak_simulated_power_watts": max(
+                    r["simulated_peak_power_watts"] for r in rows
+                ),
+                "total_simulated_energy_joules": sum(
+                    r["simulated_total_energy_joules"] for r in rows
+                ),
+                "total_simulated_energy_wh": sum(
+                    r["simulated_energy_wh"] for r in rows
+                ),
+            }
+        )
+    return summary_rows
+
+
+class FederatedServer:
+    """Central federated server coordinating client rounds, evaluation, and logging."""
+
+    def __init__(
+        self,
+        model: nn.Module,
+        clients: dict,
+        validation_loader,
+        algorithm: str = "fedavg",
+        proximal_mu: float = 0.0,
+        num_rounds: int = 10,
+        learning_rate: float = 0.001,
+        local_epochs: int = 3,
+        optimizer_name: str = "adam",
+        weight_decay: float = 0.0001,
+        device: str = "cpu",
+        output_dir: str | Path = "results",
+        test_loader=None,
+        comm_config: dict | None = None,
+        monitoring_config: dict | None = None,
+        early_stopping_config: dict | None = None,
+    ):
+        self.algorithm = algorithm.lower()
+        if self.algorithm not in ("fedavg", "fedprox"):
+            raise ValueError(f"Unsupported algorithm: {algorithm}")
+        if self.algorithm == "fedprox" and proximal_mu <= 0:
+            raise ValueError("FedProx requires proximal_mu > 0.")
+        if self.algorithm == "fedavg" and proximal_mu != 0:
+            raise ValueError("FedAvg requires proximal_mu = 0.0.")
+        if num_rounds < 1 or not clients:
+            raise ValueError("num_rounds and client collection must be non-empty.")
+
+        self.device = torch.device(device)
+        self.model = model.to(self.device)
+        self.client_eval_model = copy.deepcopy(model).to(self.device)
+        self.clients = clients
+        self.validation_loader = validation_loader
+        self.test_loader = test_loader
+        self.proximal_mu = float(proximal_mu)
+        self.num_rounds = int(num_rounds)
+        self.learning_rate = float(learning_rate)
+        self.local_epochs = int(local_epochs)
+        self.optimizer_name = optimizer_name
+        self.weight_decay = float(weight_decay)
+
+        self.output_dir = Path(output_dir)
+        self.ckpt_dir = self.output_dir / "checkpoints"
+        self.log_dir = self.output_dir / "logs"
+        self.comm_dir = self.output_dir / "communication"
+        for directory in (self.ckpt_dir, self.log_dir, self.comm_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+
+        sim_cfg = (comm_config or {}).get("simulation", {})
+        self.bandwidth_mbps = float(sim_cfg.get("bandwidth_mbps", 10.0))
+        self.latency_ms = float(sim_cfg.get("latency_ms", 50.0))
+
+        power_cfg = (monitoring_config or {}).get("power")
+        self.power_config = DevicePowerConfig.from_config(power_cfg, device=str(self.device))
+
+        es_cfg = early_stopping_config or {}
+        self.early_stopping_enabled = bool(es_cfg.get("enabled", False))
+        self.early_stopping_monitor = str(es_cfg.get("monitor", "val_accuracy")).lower()
+        self.early_stopping_mode = str(es_cfg.get("mode", "max")).lower()
+        self.early_stopping_patience = int(es_cfg.get("patience", 5))
+        self.early_stopping_min_delta = float(es_cfg.get("min_delta", 0.0))
+
+    def _run_client_round(
+        self,
+        round_number: int,
+        client_id,
+        train_loader,
+        global_model_bytes: int,
+        client_cum_comm_bytes: dict,
+    ) -> tuple[dict, dict, list[dict]]:
+        """Execute local training, per-client validation, profiling, latency, and power."""
+        client_start = time.perf_counter()
+
+        with ClientProfiler(client_id=client_id, round_id=round_number, device=self.device) as prof:
+            train_res = train_local_model(
+                global_model=self.model,
+                train_loader=train_loader,
+                learning_rate=self.learning_rate,
+                local_epochs=self.local_epochs,
+                optimizer_name=self.optimizer_name,
+                weight_decay=self.weight_decay,
+                device=self.device,
+                proximal_mu=self.proximal_mu,
+            )
+
+        prof_metrics = prof.metrics()
+        state = train_res["state_dict"]
+
+        # Evaluate this client's local model on the validation set.
+        self.client_eval_model.load_state_dict(state)
+        client_val = evaluate_model(self.client_eval_model, self.validation_loader, self.device)
+
+        client_elapsed = time.perf_counter() - client_start
+        num_samples = train_res["num_samples"]
+
+        download_bytes = global_model_bytes
+        upload_bytes = model_size_bytes(state)
+        total_comm_bytes = upload_bytes + download_bytes
+        client_cum_comm_bytes[client_id] += total_comm_bytes
+
+        download_time_s = net_transfer_seconds(download_bytes, self.bandwidth_mbps)
+        upload_time_s = net_transfer_seconds(upload_bytes, self.bandwidth_mbps)
+        rtt_latency_ms = 2.0 * self.latency_ms
+        comm_latency_s = download_time_s + upload_time_s + (rtt_latency_ms / 1000.0)
+        total_client_latency_s = train_res["training_time_seconds"] + comm_latency_s
+
+        power_metrics = simulate_client_power(
+            profiler_metrics=prof_metrics,
+            training_time_seconds=train_res["training_time_seconds"],
+            upload_time_seconds=upload_time_s,
+            download_time_seconds=download_time_s,
+            device=str(self.device),
+            power_config=self.power_config,
+        )
+
+        record = {
+            "round": round_number,
+            "client_id": client_id,
+            "num_samples": num_samples,
+            "train_loss": train_res["train_loss"],
+            "train_accuracy": train_res["train_accuracy"],
+            "validation_loss": client_val["loss"],
+            "validation_accuracy": client_val["accuracy"],
+            "training_time_seconds": train_res["training_time_seconds"],
+            "validation_time_seconds": client_val["eval_time_seconds"],
+            "client_elapsed_seconds": client_elapsed,
+            "compute_time_s": prof_metrics["compute_time_s"],
+            "cpu_time_s": prof_metrics["cpu_time_s"],
+            "cpu_util_pct_est": prof_metrics["cpu_util_pct_est"],
+            "cpu_usage": train_res["cpu_usage"],
+            "memory_usage_mb": train_res["memory_usage_mb"],
+            "ram_peak_mb": prof_metrics["ram_peak_mb"],
+            "ram_avg_mb": prof_metrics["ram_avg_mb"],
+            "upload_bytes": upload_bytes,
+            "download_bytes": download_bytes,
+            "total_comm_bytes": total_comm_bytes,
+            "upload_mb": upload_bytes / (1024 ** 2),
+            "download_mb": download_bytes / (1024 ** 2),
+            "total_comm_mb": total_comm_bytes / (1024 ** 2),
+            "cumulative_client_comm_mb": client_cum_comm_bytes[client_id] / (1024 ** 2),
+            "bandwidth_mbps": self.bandwidth_mbps,
+            "network_latency_ms": self.latency_ms,
+            "rtt_latency_ms": rtt_latency_ms,
+            "download_time_seconds": download_time_s,
+            "upload_time_seconds": upload_time_s,
+            "communication_latency_seconds": comm_latency_s,
+            "total_client_latency_seconds": total_client_latency_s,
+            **power_metrics,
+        }
+        for optional_key in ("gpu_util_pct_avg", "gpu_util_pct_peak", "vram_peak_mb"):
+            if optional_key in prof_metrics:
+                record[optional_key] = prof_metrics[optional_key]
+
+        epoch_rows = [
+            {
+                "round": round_number,
+                "client_id": client_id,
+                "epoch": epoch_idx,
+                "train_loss": ep_loss,
+                "train_accuracy": ep_acc,
+            }
+            for epoch_idx, (ep_loss, ep_acc) in enumerate(
+                zip(train_res["epoch_losses"], train_res["epoch_accuracies"]),
+                start=1,
+            )
+        ]
+
+        return {"state_dict": state, "num_samples": num_samples}, record, epoch_rows
+
+    def run(self) -> dict:
+        """Run all federated communication rounds and persist metrics, checkpoints, and metadata."""
+        hardware_profile = HardwareProfile.capture().to_dict()
+        write_json(self.log_dir / "hardware_profile.json", hardware_profile)
+
+        model_parameters = count_parameters(self.model)
+        global_model_bytes = model_size_bytes(self.model.state_dict())
+        num_clients = len(self.clients)
+
+        round_records = []
+        client_records = []
+        client_epoch_records = []
+        communication_records = []
+        system_records = []
+
+        cumulative_communication_bytes = 0
+        cumulative_energy_joules = 0.0
+        client_cum_comm_bytes = defaultdict(int)
+
+        best_validation_accuracy = -1.0
+        best_validation_loss = float("inf")
+        best_round = None
+        best_monitored = (
+            -float("inf") if self.early_stopping_mode == "max" else float("inf")
+        )
+        no_improve_rounds = 0
+        stopped_early = False
+        stop_round = None
+
+        training_start = time.perf_counter()
+
+        for round_number in range(1, self.num_rounds + 1):
+            print(f"\nRound {round_number}/{self.num_rounds}", flush=True)
+            print("-" * 70, flush=True)
+            round_start = time.perf_counter()
+
+            client_states = []
+            client_sizes = []
+            round_client_rows = []
+
+            for client_id, train_loader in self.clients.items():
+                payload, record, epoch_rows = self._run_client_round(
+                    round_number=round_number,
+                    client_id=client_id,
+                    train_loader=train_loader,
+                    global_model_bytes=global_model_bytes,
+                    client_cum_comm_bytes=client_cum_comm_bytes,
+                )
+                client_states.append(payload["state_dict"])
+                client_sizes.append(payload["num_samples"])
+                round_client_rows.append(record)
+                client_records.append(record)
+                client_epoch_records.extend(epoch_rows)
+
+                print(
+                    f" Client {client_id}: "
+                    f"TrainLoss={record['train_loss']:.4f}, "
+                    f"TrainAcc={record['train_accuracy']:.4f}, "
+                    f"ValLoss={record['validation_loss']:.4f}, "
+                    f"ValAcc={record['validation_accuracy']:.4f}, "
+                    f"Time={record['training_time_seconds']:.2f}s, "
+                    f"Latency={record['communication_latency_seconds']:.3f}s, "
+                    f"Power={record['simulated_avg_power_watts']:.2f}W",
+                    flush=True,
+                )
+
+            # Server aggregation
+            aggregation_start = time.perf_counter()
+            global_state = fedavg_aggregate(client_states, client_sizes)
+            self.model.load_state_dict(global_state)
+            aggregation_time = time.perf_counter() - aggregation_start
+
+            # Global validation
+            validation = evaluate_model(self.model, self.validation_loader, self.device)
+            global_model_bytes = model_size_bytes(self.model.state_dict())
+
+            round_time = time.perf_counter() - round_start
+            total_samples = sum(client_sizes)
+
+            # Train metrics (both sample-weighted global and unweighted client mean)
+            global_train_loss = (
+                sum(r["train_loss"] * r["num_samples"] for r in round_client_rows) / total_samples
+            )
+            global_train_accuracy = (
+                sum(r["train_accuracy"] * r["num_samples"] for r in round_client_rows)
+                / total_samples
+            )
+            mean_train_loss = sum(r["train_loss"] for r in round_client_rows) / num_clients
+            mean_train_accuracy = sum(r["train_accuracy"] for r in round_client_rows) / num_clients
+            mean_client_val_loss = (
+                sum(r["validation_loss"] for r in round_client_rows) / num_clients
+            )
+            mean_client_val_acc = (
+                sum(r["validation_accuracy"] for r in round_client_rows) / num_clients
+            )
+
+            # Timing & latency
+            total_client_training_time = sum(
+                r["training_time_seconds"] for r in round_client_rows
+            )
+            mean_client_training_time = total_client_training_time / num_clients
+            max_client_training_time = max(
+                r["training_time_seconds"] for r in round_client_rows
+            )
+
+            round_upload_bytes = sum(r["upload_bytes"] for r in round_client_rows)
+            round_download_bytes = sum(r["download_bytes"] for r in round_client_rows)
+            total_communication_bytes = round_upload_bytes + round_download_bytes
+            cumulative_communication_bytes += total_communication_bytes
+
+            upload_time = net_transfer_seconds(round_upload_bytes, self.bandwidth_mbps)
+            download_time = net_transfer_seconds(round_download_bytes, self.bandwidth_mbps)
+            estimated_latency_time = (2.0 * num_clients * self.latency_ms) / 1000.0
+            estimated_communication_time = upload_time + download_time + estimated_latency_time
+
+            mean_client_latency = (
+                sum(r["total_client_latency_seconds"] for r in round_client_rows) / num_clients
+            )
+            max_client_latency = max(
+                r["total_client_latency_seconds"] for r in round_client_rows
+            )
+
+            # Power & energy
+            mean_client_power_w = (
+                sum(r["simulated_avg_power_watts"] for r in round_client_rows) / num_clients
+            )
+            total_client_power_w = sum(
+                r["simulated_avg_power_watts"] for r in round_client_rows
+            )
+            round_energy_j = sum(
+                r["simulated_total_energy_joules"] for r in round_client_rows
+            )
+            cumulative_energy_joules += round_energy_j
+
+            round_records.append(
+                {
+                    "round": round_number,
+                    "global_train_loss": global_train_loss,
+                    "global_train_accuracy": global_train_accuracy,
+                    "mean_train_loss": mean_train_loss,
+                    "mean_train_accuracy": mean_train_accuracy,
+                    "validation_loss": validation["loss"],
+                    "validation_accuracy": validation["accuracy"],
+                    "mean_client_validation_loss": mean_client_val_loss,
+                    "mean_client_validation_accuracy": mean_client_val_acc,
+                    "round_time_seconds": round_time,
+                    "client_training_time_seconds": total_client_training_time,
+                    "mean_client_training_time_seconds": mean_client_training_time,
+                    "max_client_training_time_seconds": max_client_training_time,
+                    "aggregation_time_seconds": aggregation_time,
+                    "validation_time_seconds": validation["eval_time_seconds"],
+                    "estimated_communication_time_seconds": estimated_communication_time,
+                    "estimated_latency_time_seconds": estimated_latency_time,
+                    "mean_client_latency_seconds": mean_client_latency,
+                    "max_client_latency_seconds": max_client_latency,
+                    "upload_bytes": round_upload_bytes,
+                    "download_bytes": round_download_bytes,
+                    "total_communication_bytes": total_communication_bytes,
+                    "cumulative_communication_bytes": cumulative_communication_bytes,
+                    "model_parameters": model_parameters,
+                    "model_size_mb": global_model_bytes / (1024 ** 2),
+                    "num_clients": num_clients,
+                    "total_client_samples": total_samples,
+                    "mean_client_power_watts": mean_client_power_w,
+                    "total_client_power_watts": total_client_power_w,
+                    "total_round_energy_joules": round_energy_j,
+                    "cumulative_energy_joules": cumulative_energy_joules,
+                    "cumulative_energy_wh": cumulative_energy_joules / 3600.0,
+                }
+            )
+
+            communication_records.append(
+                {
+                    "round": round_number,
+                    "upload_bytes": round_upload_bytes,
+                    "download_bytes": round_download_bytes,
+                    "total_bytes": total_communication_bytes,
+                    "upload_mb": round_upload_bytes / (1024 ** 2),
+                    "download_mb": round_download_bytes / (1024 ** 2),
+                    "total_mb": total_communication_bytes / (1024 ** 2),
+                    "cumulative_bytes": cumulative_communication_bytes,
+                    "cumulative_mb": cumulative_communication_bytes / (1024 ** 2),
+                    "bandwidth_mbps": self.bandwidth_mbps,
+                    "latency_ms": self.latency_ms,
+                    "upload_time_seconds": upload_time,
+                    "download_time_seconds": download_time,
+                    "latency_time_seconds": estimated_latency_time,
+                    "estimated_communication_time_seconds": estimated_communication_time,
+                }
+            )
+
+            system_records.append(
+                {
+                    "round": round_number,
+                    "round_time_seconds": round_time,
+                    "mean_client_compute_time_s": (
+                        sum(r["compute_time_s"] for r in round_client_rows) / num_clients
+                    ),
+                    "total_client_cpu_time_s": sum(
+                        r["cpu_time_s"] for r in round_client_rows
+                    ),
+                    "ram_peak_mb": max(r["ram_peak_mb"] for r in round_client_rows),
+                    "mean_ram_avg_mb": (
+                        sum(r["ram_avg_mb"] for r in round_client_rows) / num_clients
+                    ),
+                    "mean_client_power_watts": mean_client_power_w,
+                    "total_client_power_watts": total_client_power_w,
+                    "total_round_energy_joules": round_energy_j,
+                    "cumulative_energy_joules": cumulative_energy_joules,
+                    "cumulative_energy_wh": cumulative_energy_joules / 3600.0,
+                    "mean_client_latency_seconds": mean_client_latency,
+                    "max_client_latency_seconds": max_client_latency,
+                    "inference_latency_ms": validation["inference_latency_ms"],
+                }
+            )
+
+            # Checkpoints
+            torch.save(self.model.state_dict(), self.ckpt_dir / "global_model.pt")
+            if validation["accuracy"] > best_validation_accuracy:
+                best_validation_accuracy = validation["accuracy"]
+                best_validation_loss = validation["loss"]
+                best_round = round_number
+                torch.save(self.model.state_dict(), self.ckpt_dir / "best_model.pt")
+
+            if round_number % 10 == 0 or round_number == self.num_rounds:
+                torch.save(
+                    self.model.state_dict(),
+                    self.ckpt_dir / f"round_{round_number:03d}.pt",
+                )
+
+            # Persist CSVs incrementally after every round
+            write_csv(self.log_dir / "round_metrics.csv", round_records)
+            write_csv(self.log_dir / "client_metrics.csv", client_records)
+            write_csv(self.log_dir / "client_epoch_metrics.csv", client_epoch_records)
+            write_csv(self.log_dir / "system_metrics.csv", system_records)
+            write_csv(self.comm_dir / "communication_metrics.csv", communication_records)
+
+            print(
+                f" Global Train Loss: {global_train_loss:.4f} | "
+                f"Train Acc: {global_train_accuracy:.4f} | "
+                f"Val Loss: {validation['loss']:.4f} | "
+                f"Val Acc: {validation['accuracy']:.4f}"
+            )
+            print(
+                f" Round Time: {round_time:.2f}s | "
+                f"Comm: {total_communication_bytes / (1024 ** 2):.4f} MB | "
+                f"Mean Client Power: {mean_client_power_w:.2f}W | "
+                f"Round Energy: {round_energy_j:.2f}J",
+                flush=True,
+            )
+
+            if self.early_stopping_enabled:
+                current_val = (
+                    validation["loss"]
+                    if "loss" in self.early_stopping_monitor
+                    else validation["accuracy"]
+                )
+                improved = (
+                    current_val > best_monitored + self.early_stopping_min_delta
+                    if self.early_stopping_mode == "max"
+                    else current_val < best_monitored - self.early_stopping_min_delta
+                )
+                if improved:
+                    best_monitored = current_val
+                    no_improve_rounds = 0
+                else:
+                    no_improve_rounds += 1
+                    if no_improve_rounds >= self.early_stopping_patience:
+                        stopped_early = True
+                        stop_round = round_number
+                        torch.save(
+                            self.model.state_dict(),
+                            self.ckpt_dir / f"round_{round_number:03d}.pt",
+                        )
+                        print(
+                            f"\nEarly stopping triggered at round {round_number} "
+                            f"(no {self.early_stopping_monitor} improvement for "
+                            f"{self.early_stopping_patience} rounds).",
+                            flush=True,
+                        )
+                        break
+
+        total_training_time = time.perf_counter() - training_start
+
+        # Per-client summary across all rounds
+        client_summary_rows = _build_client_summary(client_records)
+        write_csv(self.log_dir / "client_summary.csv", client_summary_rows)
+
+        # Evaluate best checkpoint for inference latency & optional test set
+        best_ckpt = self.ckpt_dir / "best_model.pt"
+        eval_model = self.client_eval_model
+        if best_ckpt.exists():
+            eval_model.load_state_dict(_load_state_dict(best_ckpt, self.device))
+        else:
+            eval_model.load_state_dict(self.model.state_dict())
+
+        best_val_eval = evaluate_model(eval_model, self.validation_loader, self.device)
+        test_metrics = None
+        if self.test_loader is not None:
+            test_metrics = evaluate_model(eval_model, self.test_loader, self.device)
+            write_json(self.log_dir / "test_metrics.json", test_metrics)
+
+        inference_latency_ms = (
+            test_metrics["inference_latency_ms"]
+            if test_metrics is not None
+            else best_val_eval["inference_latency_ms"]
+        )
+        inference_latency_batch_ms = (
+            test_metrics["inference_latency_batch_ms"]
+            if test_metrics is not None
+            else best_val_eval["inference_latency_batch_ms"]
+        )
+
+        mean_power_overall = (
+            sum(r["simulated_avg_power_watts"] for r in client_records) / len(client_records)
+            if client_records
+            else 0.0
+        )
+
+        metadata = {
+            "algorithm": self.algorithm,
+            "proximal_mu": self.proximal_mu,
+            "num_rounds": self.num_rounds,
+            "actual_rounds_completed": len(round_records),
+            "stopped_early": stopped_early,
+            "stop_round": stop_round,
+            "num_clients": num_clients,
+            "local_epochs": self.local_epochs,
+            "learning_rate": self.learning_rate,
+            "optimizer": self.optimizer_name,
+            "weight_decay": self.weight_decay,
+            "device": str(self.device),
+            "model_parameters": model_parameters,
+            "model_size_mb": global_model_bytes / (1024 ** 2),
+            "total_training_time_seconds": total_training_time,
+            "total_training_time": total_training_time,
+            "total_communication_mb": cumulative_communication_bytes / (1024 ** 2),
+            "bandwidth_mbps": self.bandwidth_mbps,
+            "latency_ms": self.latency_ms,
+            "mean_client_power_watts": mean_power_overall,
+            "total_energy_joules": cumulative_energy_joules,
+            "total_energy_wh": cumulative_energy_joules / 3600.0,
+            "inference_latency_ms": inference_latency_ms,
+            "inference_latency_batch_ms": inference_latency_batch_ms,
+            "best_validation_accuracy": best_validation_accuracy,
+            "best_validation_loss": best_validation_loss,
+            "best_round": best_round,
+            "test_metrics": test_metrics,
+            "hardware_profile": hardware_profile,
+        }
+        write_json(self.log_dir / "experiment_metadata.json", metadata)
+
+        print(f"\nFederated training ({self.algorithm.upper()}) completed.")
+        print(f"Total training time : {total_training_time:.2f} seconds")
+        print(
+            f"Total communication : {cumulative_communication_bytes / (1024 ** 2):.4f} MB"
+        )
+        print(
+            f"Total sim energy    : {cumulative_energy_joules:.2f} J "
+            f"({cumulative_energy_joules / 3600.0:.6f} Wh)"
+        )
+
+        return {
+            "model": self.model,
+            "round_metrics": round_records,
+            "client_metrics": client_records,
+            "client_epoch_metrics": client_epoch_records,
+            "client_summary": client_summary_rows,
+            "communication_metrics": communication_records,
+            "system_metrics": system_records,
+            "metadata": metadata,
+        }
+
+
+def run_federated_training(
+    model,
+    clients,
+    validation_loader,
+    algorithm="fedavg",
+    proximal_mu=0.0,
+    num_rounds=10,
+    learning_rate=0.001,
+    local_epochs=3,
+    optimizer_name="adam",
+    weight_decay=0.0001,
+    device="cpu",
+    output_dir="results",
+    test_loader=None,
+    comm_config=None,
+    monitoring_config=None,
+    early_stopping_config=None,
+):
+    """Convenience wrapper to instantiate `FederatedServer` and run training."""
+    server = FederatedServer(
+        model=model,
+        clients=clients,
+        validation_loader=validation_loader,
+        algorithm=algorithm,
+        proximal_mu=proximal_mu,
+        num_rounds=num_rounds,
+        learning_rate=learning_rate,
+        local_epochs=local_epochs,
+        optimizer_name=optimizer_name,
+        weight_decay=weight_decay,
+        device=device,
+        output_dir=output_dir,
+        test_loader=test_loader,
+        comm_config=comm_config,
+        monitoring_config=monitoring_config,
+        early_stopping_config=early_stopping_config,
+    )
+    return server.run()

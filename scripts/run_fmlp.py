@@ -1,6 +1,9 @@
 
 import subprocess
 import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 datasets = [
@@ -42,6 +45,7 @@ for dataset in datasets:
 
         subprocess.run(
             command,
+            cwd=PROJECT_ROOT,
             check=True
         )
 

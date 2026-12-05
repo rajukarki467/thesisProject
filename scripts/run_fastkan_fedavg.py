@@ -52,4 +52,4 @@ for dataset in datasets:
         )
 
 
-print("\nAll six EfficientKAN-FedAvg experiments completed.")
+print("\nAll six FastKAN-FedAvg experiments completed.")

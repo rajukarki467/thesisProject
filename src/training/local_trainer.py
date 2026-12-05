@@ -27,11 +27,15 @@ def train_local_model(
         raise ValueError("local_epochs must be at least 1.")
 
     model = copy.deepcopy(global_model).to(device)
-    # Fixed reference: global parameters at the beginning of this client update.
-    global_parameters = {
-        name: p.detach().clone().to(device)
-        for name, p in global_model.named_parameters()
-    }
+    # Fixed reference for FedProx proximal term; skipped under FedAvg (proximal_mu == 0).
+    global_parameters = (
+        {
+            name: p.detach().clone().to(device)
+            for name, p in global_model.named_parameters()
+        }
+        if proximal_mu > 0
+        else None
+    )
     criterion = nn.CrossEntropyLoss()
 
     if optimizer_name.lower() == "adam":

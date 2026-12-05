@@ -70,6 +70,12 @@ monitoring:
     cpu_usage: true
     memory_usage: true
 
+  power:
+    idle_power_watts: 1.5
+    max_compute_power_watts: 6.5
+    tx_power_watts: 1.8
+    rx_power_watts: 1.2
+
   logging:
     round_metrics: true
     client_metrics: true

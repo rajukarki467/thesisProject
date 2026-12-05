@@ -139,6 +139,8 @@ def load_federated_data(
 ):
 
     root = Path("data/partitions") / dataset_name
+    if not root.exists():
+        root = Path(__file__).resolve().parents[2] / "data" / "partitions" / dataset_name
 
     client_dir = root / f"alpha_{alpha}"
 

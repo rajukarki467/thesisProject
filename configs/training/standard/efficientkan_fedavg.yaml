@@ -1,26 +1,29 @@
-###standard/effientkan_fedavg.yaml
 model:
-  name: efficientkan
+  name: efficientkan          # or fastkan
   input_dim: 32
   hidden_dims: [16, 8]
   output_dim: 5
   grid_size: 5
   spline_order: 3
-  grid_range: [-5, 5]
+  grid_range: [-2, 2]         # ← tighten unless you verified inputs span [-5,5]
 
 federated:
   algorithm: fedavg
   proximal_mu: 0.0
 
 training:
-  learning_rate: 0.001
+  learning_rate: 0.0005
   optimizer: adam
-  local_epochs: 3
+  local_epochs: 1
   batch_size: 32
-  dropout: 0.3
+  dropout: 0.5
+  weight_decay: 0.001
+  label_smoothing: 0.1
+  grad_clip_norm: 1.0
+  class_weights: balanced
   early_stopping:
     enabled: true
     monitor: val_accuracy
     mode: max
-    patience: 5
+    patience: 10
     min_delta: 0.001

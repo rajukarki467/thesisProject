@@ -16,4 +16,4 @@ training:
   learning_rate: 0.001
   optimizer: adam
   local_epochs: 3
-  batch_size: 64
+  batch_size: 32

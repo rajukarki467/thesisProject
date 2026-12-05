@@ -1,4 +1,4 @@
-## pantomkins/fastkan_fedavg.yaml
+## pantomkins/fastkan_fedprox.yaml
 model:
   name: fastkan
   input_dim: 32
@@ -13,4 +13,4 @@ training:
   learning_rate: 0.001
   optimizer: adam
   local_epochs: 3
-  batch_size: 64
+  batch_size: 32

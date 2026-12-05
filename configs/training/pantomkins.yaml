@@ -3,9 +3,9 @@ experiment:
   dataset: pantomkins
   seed: 42
   num_clients: 8
-  num_rounds: 15
+  num_rounds: 10
   local_epochs: 3
-  batch_size: 64
+  batch_size: 32
 
 data:
   train_dir: data/partitions/pantomkins
@@ -27,6 +27,13 @@ training:
   optimizer: adam
   learning_rate: 0.001
   weight_decay: 0.0001
+  dropout: 0.3                  # ← new
+  early_stopping:               # ← new
+    enabled: true
+    monitor: val_accuracy
+    mode: max
+    patience: 5
+    min_delta: 0.001
 
 communication:
   enabled: true

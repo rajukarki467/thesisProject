@@ -8,6 +8,7 @@ from .filter_ecg import butterworth_filter
 from .segmentation import segment_heartbeats
 from .normalization import zscore_normalize
 from .resampling import resample_heartbeats
+from .rr_features import compute_rr_features, map_peak_rr_features
 from .labels import SYMBOL_TO_AAMI
 
 
@@ -237,7 +238,9 @@ def preprocess_record(
     post_r=180,
     target_features=32,
     epsilon=1e-8,
-    tolerance_seconds=0.15
+    tolerance_seconds=0.15,
+    include_rr=False,
+    local_rr_window=10,
 ):
     """
     Complete ECG preprocessing pipeline for one MIT-BIH record.
@@ -280,15 +283,19 @@ def preprocess_record(
     signal = np.asarray(signal, dtype=float).squeeze()
 
     # ---------------------------------------------------------
-    # 3. Detect R-peaks using Pan-Tompkins
+    # 3. Detect R-peaks using Pan-Tompkins & compute RR from detected peaks ONLY
     # ---------------------------------------------------------
-    detected_peaks = pan_tompkins_detector(
-        signal,
-        fs=fs
+    detected_peaks = np.sort(
+        np.asarray(pan_tompkins_detector(signal, fs=fs), dtype=int)
+    )
+    rr_all = compute_rr_features(
+        detected_peaks,
+        fs=fs,
+        local_window=local_rr_window,
     )
 
     # ---------------------------------------------------------
-    # 4. Apply Butterworth band-pass filter
+    # 4. Filter continuous record before cutting beats
     # ---------------------------------------------------------
     filtered = butterworth_filter(
         signal,
@@ -321,7 +328,7 @@ def preprocess_record(
     aami_reference_symbols = reference_symbols[aami_mask]
 
     # ---------------------------------------------------------
-    # 7. Match detected peaks with reference annotations
+    # 7. Match detected peaks with reference annotations ONLY to assign labels
     # ---------------------------------------------------------
     matched_peaks, matched_symbols, unmatched_peaks = (
         match_rpeaks_to_annotations(
@@ -332,9 +339,17 @@ def preprocess_record(
             tolerance_seconds=tolerance_seconds
         )
     )
+    det_comp = compare_annotations_on_signal(
+        filtered,
+        aami_reference_peaks,
+        aami_reference_symbols,
+        detected_peaks,
+        fs=fs,
+        tolerance_seconds=tolerance_seconds,
+    )
 
     # ---------------------------------------------------------
-    # 8. Extract heartbeat windows
+    # 8. Extract heartbeat windows & map RR features
     # ---------------------------------------------------------
     heartbeats, valid_peaks = segment_heartbeats(
         filtered,
@@ -342,6 +357,7 @@ def preprocess_record(
         pre_r=pre_r,
         post_r=post_r
     )
+    rr_features = map_peak_rr_features(detected_peaks, valid_peaks, rr_all)
 
     # Map each matched detected peak to its reference symbol
     peak_to_symbol = dict(
@@ -392,9 +408,14 @@ def preprocess_record(
     # ---------------------------------------------------------
     # 12. Resample each heartbeat
     # ---------------------------------------------------------
-    features = resample_heartbeats(
+    morphology = resample_heartbeats(
         normalized,
         target_features
+    )
+    features = (
+        np.hstack([morphology, rr_features]).astype(np.float32)
+        if include_rr
+        else morphology.astype(np.float32)
     )
 
     # ---------------------------------------------------------
@@ -404,6 +425,8 @@ def preprocess_record(
         "X": features,
         "y": labels,
         "r_peaks": valid_peaks,
+        "normalized_beats": normalized.astype(np.float32),
+        "rr_features": rr_features,
         "channel": channel,
         "record_id": record.record_name,
 
@@ -415,5 +438,9 @@ def preprocess_record(
         "total_reference_aami": len(aami_reference_peaks),
         "total_matched": len(matched_peaks),
         "total_unmatched": len(unmatched_peaks),
+        "false_positives": int(det_comp["false_positives"]),
+        "false_negatives": int(det_comp["false_negatives"]),
+        "class_detection_summary": det_comp["class_summary"],
+        "tolerance_seconds": float(tolerance_seconds),
         "total_heartbeats": len(heartbeats)
     }

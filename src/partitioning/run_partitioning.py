@@ -5,6 +5,7 @@ Run from the project root:
 """
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 
@@ -144,6 +145,14 @@ def save_client_mapping(
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Partition MIT-BIH datasets by patient and Dirichlet alpha.")
+    parser.add_argument(
+        "--variant",
+        default=None,
+        help="Optional variant under data/processed_variants/<dataset>/<variant>.npz (e.g., A_32, B_34, C_130).",
+    )
+    args = parser.parse_args()
+
     cfg = load_config(CONFIG_PATH)
     seed = int(cfg["project"]["seed"])
     class_names = list(cfg["project"]["class_names"])
@@ -151,10 +160,19 @@ def main() -> None:
     class_count = len(class_names)
     paired_records = cfg["split"]["paired_records"]
 
-    dataset_paths = {
-        name: ROOT / relative_path
-        for name, relative_path in cfg["datasets"].items()
-    }
+    if args.variant:
+        dataset_paths = {
+            name: ROOT / "data" / "processed_variants" / name / f"{args.variant}.npz"
+            for name in cfg["datasets"]
+        }
+        output_root = ROOT / "data" / "partitions_variants" / args.variant
+    else:
+        dataset_paths = {
+            name: ROOT / relative_path
+            for name, relative_path in cfg["datasets"].items()
+        }
+        output_root = ROOT / cfg["federated"]["output_dir"]
+
     datasets = {
         name: load_dataset(name, path, class_mapping)
         for name, path in dataset_paths.items()
@@ -202,7 +220,6 @@ def main() -> None:
     for name in ("train", "validation", "test"):
         print(f"  {name}: {len(splits[name])} records")
 
-    output_root = ROOT / cfg["federated"]["output_dir"]
     for method, dataset in datasets.items():
         method_dir = output_root / method
         save_npz_subset(dataset, splits["validation"], method_dir / "validation.npz")

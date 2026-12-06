@@ -14,7 +14,7 @@ from sklearn.metrics import confusion_matrix, precision_recall_fscore_support
 
 from src.models.common.device import resolve_device
 from src.training.aggregation import fedavg_aggregate
-from src.training.local_trainer import train_local_model
+from src.training.local_trainer import build_criterion, train_local_model
 from src.training.profiler import (
     ClientProfiler,
     DevicePowerConfig,
@@ -44,28 +44,44 @@ def compute_class_weights(
     all_labels,
     num_classes: int,
     mode: str | None = "sqrt_inv",
+    ignore_classes: tuple[int, ...] = (4,),
 ) -> torch.Tensor:
-    """Compute normalized per-class weights under uniform, balanced, sqrt_inv, or capped mode."""
+    """Compute normalized per-class weights under uniform, balanced, sqrt_inv, or capped mode.
+
+    Classes in ``ignore_classes`` (e.g. Q=4) receive weight 0.0 and are excluded
+    from weight normalization.
+    """
     if isinstance(all_labels, torch.Tensor):
         labels_arr = all_labels.detach().cpu().numpy().astype(np.int64)
     else:
         labels_arr = np.asarray(all_labels, dtype=np.int64)
 
-    counts = np.bincount(labels_arr, minlength=num_classes)
-    counts = np.maximum(counts, 1)  # avoid /0
-    inv = len(labels_arr) / (num_classes * counts)
+    counts = np.bincount(labels_arr, minlength=num_classes).astype(np.float64)
+    ignore_set = {int(c) for c in (ignore_classes or ())}
+    active_mask = np.array([c not in ignore_set for c in range(num_classes)], dtype=bool)
+    if not active_mask.any():
+        raise ValueError("At least one active class is required to compute class weights.")
+
+    active_total = float(counts[active_mask].sum())
+    n_active = int(active_mask.sum())
+    active_counts = np.maximum(counts[active_mask], 1.0)
+    inv_active = active_total / (n_active * active_counts)
+
     norm_mode = mode.lower() if isinstance(mode, str) else mode
     if norm_mode in (None, "none", "uniform"):
-        w = np.ones(num_classes, dtype=np.float64)
+        w_active = np.ones(n_active, dtype=np.float64)
     elif norm_mode == "balanced":
-        w = inv  # OLD behaviour
+        w_active = inv_active
     elif norm_mode == "sqrt_inv":
-        w = np.sqrt(inv)  # NEW default
+        w_active = np.sqrt(inv_active)
     elif norm_mode == "capped":
-        w = np.minimum(inv, 5.0)  # NEW alt
+        w_active = np.minimum(inv_active, 5.0)
     else:
         raise ValueError(f"Unknown class_weights mode: {mode}")
-    w = w / w.mean()  # normalise
+
+    w_active = w_active / w_active.mean()
+    w = np.zeros(num_classes, dtype=np.float64)
+    w[active_mask] = w_active
     return torch.tensor(w, dtype=torch.float32)
 
 
@@ -74,6 +90,7 @@ def compute_global_class_weights(
     num_classes: int,
     device=None,
     mode: str | None = "sqrt_inv",
+    ignore_classes: tuple[int, ...] = (4,),
 ) -> torch.Tensor:
     """Compute global class weights once across all concatenated client partitions."""
     all_labels = []
@@ -88,7 +105,12 @@ def compute_global_class_weights(
     concat_labels = np.concatenate(all_labels).astype(np.int64)
     if concat_labels.size == 0:
         raise ValueError("Cannot compute class weights from empty client partitions.")
-    tensor = compute_class_weights(concat_labels, num_classes=num_classes, mode=mode)
+    tensor = compute_class_weights(
+        concat_labels,
+        num_classes=num_classes,
+        mode=mode,
+        ignore_classes=ignore_classes,
+    )
     return tensor.to(device) if device is not None else tensor
 
 
@@ -98,7 +120,7 @@ def evaluate_model(
     device,
     include_confusion_matrix: bool = False,
 ) -> dict:
-    """Evaluate classification loss, accuracy, and inference latency on a DataLoader."""
+    """Evaluate classification loss, accuracy, macro-F1 variants, and inference latency."""
     model.eval()
     criterion = nn.CrossEntropyLoss()
     device_obj = torch.device(device)
@@ -108,8 +130,8 @@ def evaluate_model(
     correct = 0
     total = 0
     num_batches = 0
-    all_preds = [] if include_confusion_matrix else None
-    all_targets = [] if include_confusion_matrix else None
+    all_preds = []
+    all_targets = []
 
     if use_cuda:
         torch.cuda.synchronize(device_obj)
@@ -129,9 +151,8 @@ def evaluate_model(
             total += batch_size
             num_batches += 1
 
-            if include_confusion_matrix:
-                all_preds.append(preds.cpu().numpy())
-                all_targets.append(y.cpu().numpy())
+            all_preds.append(preds.cpu().numpy())
+            all_targets.append(y.cpu().numpy())
 
     if use_cuda:
         torch.cuda.synchronize(device_obj)
@@ -140,9 +161,19 @@ def evaluate_model(
     if total == 0:
         raise ValueError("Evaluation loader contains no samples.")
 
+    y_true = np.concatenate(all_targets)
+    y_pred = np.concatenate(all_preds)
+    label_ids = list(range(len(AAMI_CLASSES)))
+    prec_per, rec_per, f1_per, _ = precision_recall_fscore_support(
+        y_true, y_pred, labels=label_ids, average=None, zero_division=0
+    )
+
     metrics = {
         "loss": loss_sum / total,
         "accuracy": correct / total,
+        "f1_macro_nsv": float(np.mean(f1_per[:3])),
+        "f1_macro_nsvf": float(np.mean(f1_per[:4])),
+        "f1_macro_all": float(np.mean(f1_per)),
         "samples": total,
         "eval_time_seconds": eval_seconds,
         "inference_latency_ms": (eval_seconds * 1000.0) / total,
@@ -150,22 +181,20 @@ def evaluate_model(
     }
 
     if include_confusion_matrix:
-        y_true = np.concatenate(all_targets)
-        y_pred = np.concatenate(all_preds)
-        label_ids = list(range(len(AAMI_CLASSES)))
         cm = confusion_matrix(y_true, y_pred, labels=label_ids)
-        prec_macro, rec_macro, f1_macro, _ = precision_recall_fscore_support(
-            y_true, y_pred, labels=label_ids, average="macro", zero_division=0
-        )
-        _, _, f1_weighted, _ = precision_recall_fscore_support(
-            y_true, y_pred, labels=label_ids, average="weighted", zero_division=0
-        )
         metrics.update(
             {
-                "precision_macro": float(prec_macro),
-                "recall_macro": float(rec_macro),
-                "f1_macro": float(f1_macro),
-                "f1_weighted": float(f1_weighted),
+                "precision_macro": float(np.mean(prec_per)),
+                "recall_macro": float(np.mean(rec_per)),
+                "f1_macro": float(np.mean(f1_per)),
+                "per_class_precision": {cls: float(prec_per[i]) for i, cls in enumerate(AAMI_CLASSES)},
+                "per_class_recall": {cls: float(rec_per[i]) for i, cls in enumerate(AAMI_CLASSES)},
+                "per_class_f1": {cls: float(f1_per[i]) for i, cls in enumerate(AAMI_CLASSES)},
+                "f1_weighted": float(
+                    precision_recall_fscore_support(
+                        y_true, y_pred, labels=label_ids, average="weighted", zero_division=0
+                    )[2]
+                ),
                 "confusion_matrix_labels": list(AAMI_CLASSES),
                 "confusion_matrix": cm.tolist(),
             }
@@ -305,6 +334,9 @@ class FederatedServer:
         class_weights: str | bool | torch.Tensor | None = "sqrt_inv",
         lr_scheduler_config: dict | None = None,
         num_classes: int = len(AAMI_CLASSES),
+        loss_type: str = "cross_entropy",
+        focal_gamma: float = 2.0,
+        ignore_q_loss: bool = True,
     ):
         self.algorithm = algorithm.lower()
         if self.algorithm not in ("fedavg", "fedprox"):
@@ -334,6 +366,10 @@ class FederatedServer:
             float(grad_clip_norm) if grad_clip_norm is not None else None
         )
         self.lr_scheduler_config = lr_scheduler_config
+        self.loss_type = str(loss_type or "cross_entropy").lower()
+        self.focal_gamma = float(focal_gamma)
+        self.ignore_q_loss = bool(ignore_q_loss)
+        ignore_classes = (4,) if self.ignore_q_loss and self.num_classes >= 5 else ()
 
         if isinstance(class_weights, torch.Tensor):
             self.class_weights_mode = "tensor"
@@ -353,6 +389,7 @@ class FederatedServer:
                 num_classes=self.num_classes,
                 device=self.device,
                 mode=resolved_mode,
+                ignore_classes=ignore_classes,
             )
 
         self.lr_scheduler = None
@@ -392,10 +429,23 @@ class FederatedServer:
 
         es_cfg = early_stopping_config or {}
         self.early_stopping_enabled = bool(es_cfg.get("enabled", False))
-        self.early_stopping_monitor = str(es_cfg.get("monitor", "val_accuracy")).lower()
+        self.early_stopping_monitor = str(es_cfg.get("monitor", "val_macro_f1_nsv")).lower()
         self.early_stopping_mode = str(es_cfg.get("mode", "max")).lower()
         self.early_stopping_patience = int(es_cfg.get("patience", 15))
         self.early_stopping_min_delta = float(es_cfg.get("min_delta", 0.0))
+
+    @staticmethod
+    def _extract_monitored_metric(validation: dict, monitor_name: str) -> float:
+        m = str(monitor_name).lower()
+        if "loss" in m:
+            return float(validation["loss"])
+        if "nsvf" in m:
+            return float(validation["f1_macro_nsvf"])
+        if "nsv" in m or "macro_f1" in m or "f1_macro" in m:
+            return float(validation["f1_macro_nsv"])
+        if "all" in m:
+            return float(validation["f1_macro_all"])
+        return float(validation["accuracy"])
 
     def _run_client_round(
         self,
@@ -422,6 +472,8 @@ class FederatedServer:
                 class_weights=self.global_class_weights,
                 label_smoothing=self.label_smoothing,
                 grad_clip_norm=self.grad_clip_norm,
+                loss_type=self.loss_type,
+                focal_gamma=self.focal_gamma,
             )
 
         prof_metrics = prof.metrics()
@@ -536,6 +588,8 @@ class FederatedServer:
 
         best_validation_accuracy = -1.0
         best_validation_loss = float("inf")
+        best_validation_macro_f1_nsv = -1.0
+        best_ckpt_score = -float("inf") if self.early_stopping_mode == "max" else float("inf")
         best_round = None
         best_monitored = (
             -float("inf") if self.early_stopping_mode == "max" else float("inf")
@@ -552,9 +606,12 @@ class FederatedServer:
             else None
         )
         print(
-            f"[INFO] class_weights(mode={self.class_weights_mode}) = {self.global_class_weights}",
+            f"[INFO] loss={self.loss_type} (focal_gamma={self.focal_gamma}), "
+            f"ignore_q_loss={self.ignore_q_loss}, "
+            f"class_weights(mode={self.class_weights_mode}) = {self.global_class_weights}",
             flush=True,
         )
+        print(f"[INFO] monitor = {self.early_stopping_monitor} (mode={self.early_stopping_mode})", flush=True)
         print(f"[INFO] label_smoothing = {self.label_smoothing}", flush=True)
         print(
             f"[INFO] local_epochs={self.local_epochs}, num_rounds={self.num_rounds}, "
@@ -705,6 +762,9 @@ class FederatedServer:
                     "mean_train_accuracy": mean_train_accuracy,
                     "validation_loss": validation["loss"],
                     "validation_accuracy": validation["accuracy"],
+                    "validation_macro_f1_nsv": validation["f1_macro_nsv"],
+                    "validation_macro_f1_nsvf": validation["f1_macro_nsvf"],
+                    "validation_macro_f1_all": validation["f1_macro_all"],
                     "mean_client_validation_loss": mean_client_val_loss,
                     "mean_client_validation_accuracy": mean_client_val_acc,
                     "round_time_seconds": round_time,
@@ -792,11 +852,19 @@ class FederatedServer:
                 }
             )
 
-            # Checkpoints
+            # Checkpoints (track monitored metric: e.g. val_macro_f1_nsv)
             torch.save(self.model.state_dict(), self.ckpt_dir / "global_model.pt")
-            if validation["accuracy"] > best_validation_accuracy:
+            current_val = self._extract_monitored_metric(validation, self.early_stopping_monitor)
+            is_best = (
+                current_val > best_ckpt_score
+                if self.early_stopping_mode == "max"
+                else current_val < best_ckpt_score
+            )
+            if is_best:
+                best_ckpt_score = current_val
                 best_validation_accuracy = validation["accuracy"]
                 best_validation_loss = validation["loss"]
+                best_validation_macro_f1_nsv = validation["f1_macro_nsv"]
                 best_round = round_number
                 torch.save(self.model.state_dict(), self.ckpt_dir / "best_model.pt")
 
@@ -817,7 +885,8 @@ class FederatedServer:
                 f" Global Train Loss: {global_train_loss:.4f} | "
                 f"Train Acc: {global_train_accuracy:.4f} | "
                 f"Val Loss: {validation['loss']:.4f} | "
-                f"Val Acc: {validation['accuracy']:.4f}"
+                f"Val Acc: {validation['accuracy']:.4f} | "
+                f"Val F1(N,S,V): {validation['f1_macro_nsv']:.4f}"
             )
             print(
                 f" Round Time: {round_time:.2f}s | "
@@ -828,11 +897,6 @@ class FederatedServer:
             )
 
             if self.early_stopping_enabled:
-                current_val = (
-                    validation["loss"]
-                    if "loss" in self.early_stopping_monitor
-                    else validation["accuracy"]
-                )
                 improved = (
                     current_val > best_monitored + self.early_stopping_min_delta
                     if self.early_stopping_mode == "max"
@@ -940,7 +1004,13 @@ class FederatedServer:
             "inference_latency_batch_ms": inference_latency_batch_ms,
             "best_validation_accuracy": best_validation_accuracy,
             "best_validation_loss": best_validation_loss,
+            "best_validation_macro_f1_nsv": best_validation_macro_f1_nsv,
+            "best_validation_eval": best_val_eval,
             "best_round": best_round,
+            "loss_type": self.loss_type,
+            "focal_gamma": self.focal_gamma,
+            "ignore_q_loss": self.ignore_q_loss,
+            "early_stopping_monitor": self.early_stopping_monitor,
             "f1_macro": eval_summary["f1_macro"],
             "f1_weighted": eval_summary["f1_weighted"],
             "precision_macro": eval_summary["precision_macro"],
@@ -1019,6 +1089,9 @@ def run_federated_training(
     class_weights="sqrt_inv",
     lr_scheduler_config=None,
     num_classes=len(AAMI_CLASSES),
+    loss_type="cross_entropy",
+    focal_gamma=2.0,
+    ignore_q_loss=True,
 ):
     """Convenience wrapper to instantiate `FederatedServer` and run training."""
     server = FederatedServer(
@@ -1043,5 +1116,8 @@ def run_federated_training(
         class_weights=class_weights,
         lr_scheduler_config=lr_scheduler_config,
         num_classes=num_classes,
+        loss_type=loss_type,
+        focal_gamma=focal_gamma,
+        ignore_q_loss=ignore_q_loss,
     )
     return server.run()

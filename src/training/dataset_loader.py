@@ -62,9 +62,9 @@ def load_npz(file_path):
             f"Empty dataset found in {file_path}"
         )
     
-    if X.ndim != 2 or X.shape[1] != 32:
+    if X.ndim != 2 or X.shape[1] == 0:
         raise ValueError(
-            f"Expected X shape (N, 32), got {X.shape}"
+            f"Expected 2-D X with positive feature count, got {X.shape}"
         )
 
     if not np.isfinite(X).all():
@@ -137,7 +137,8 @@ def load_federated_data(
     alpha,
     num_clients=8,
     batch_size=64,
-    pin_memory=False
+    pin_memory=False,
+    include_test=True,
 ):
 
     root = Path("data/partitions") / dataset_name
@@ -168,10 +169,6 @@ def load_federated_data(
         root / "validation.npz"
     )
 
-    X_test, y_test = load_npz(
-        root / "test.npz"
-    )
-
     validation_loader = make_loader(
         X_val,
         y_val,
@@ -180,13 +177,18 @@ def load_federated_data(
         pin_memory=pin_memory
     )
 
-    test_loader = make_loader(
-        X_test,
-        y_test,
-        batch_size=batch_size,
-        shuffle=False,
-        pin_memory=pin_memory
-    )
+    test_loader = None
+    if include_test:
+        X_test, y_test = load_npz(
+            root / "test.npz"
+        )
+        test_loader = make_loader(
+            X_test,
+            y_test,
+            batch_size=batch_size,
+            shuffle=False,
+            pin_memory=pin_memory
+        )
 
     return {
         "clients": clients,

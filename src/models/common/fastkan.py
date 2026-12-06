@@ -72,12 +72,17 @@ class FastKAN(nn.Module):
         hidden_dims=None,
         output_dim=5,
         grid_size=5,
+        grid_range=(-2.0, 2.0),
         dropout=0.0,
     ):
         super().__init__()
 
         if not 0.0 <= dropout < 1.0:
             raise ValueError(f"dropout must be in [0.0, 1.0), got {dropout}")
+
+        grid_min, grid_max = float(grid_range[0]), float(grid_range[1])
+        if grid_max <= grid_min:
+            raise ValueError("grid_range maximum must exceed minimum.")
 
         hidden_dims = hidden_dims or [16,8]
 
@@ -97,7 +102,9 @@ class FastKAN(nn.Module):
                 FastKANLayer(
                     in_dim,
                     out_dim,
-                    grid_size=grid_size
+                    grid_size=grid_size,
+                    grid_min=grid_min,
+                    grid_max=grid_max,
                 )
             )
 

@@ -3,9 +3,10 @@ import numpy as np
 from .labels import AAMI_MAPPING
 
 
-def validate_dataset(X, y):
+def validate_dataset(X, y, expected_features=None):
     assert X.ndim == 2
-    assert X.shape[1] == 32
+    if expected_features is not None:
+        assert X.shape[1] == expected_features
     assert len(X) > 0, "Dataset must contain at least one sample."
     assert len(X) == len(y)
     assert np.isfinite(X).all()

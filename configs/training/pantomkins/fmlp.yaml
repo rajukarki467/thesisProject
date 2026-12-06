@@ -1,6 +1,6 @@
 model:
   name: fmlp
-  input_dim: 32
+  input_dim: 130
   hidden_dims: [32, 16]
   output_dim: 5
 
@@ -20,7 +20,7 @@ training:
   class_weights: sqrt_inv
   early_stopping:
     enabled: true
-    monitor: val_accuracy
+    monitor: val_macro_f1_nsv
     mode: max
     patience: 15
     min_delta: 0.001

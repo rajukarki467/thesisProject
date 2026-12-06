@@ -9,14 +9,19 @@ from .load_partitions import load_all_clients, load_partition_npz
 from .patient_split import load_splits, normalize_record_id
 
 
-def validate_client_arrays(clients: dict[int, dict[str, np.ndarray]], expected_features: int = 32) -> list[dict]:
+def validate_client_arrays(clients: dict[int, dict[str, np.ndarray]], expected_features: int | None = None) -> list[dict]:
     """Check feature shape, finiteness, label range (0-4), and sample counts per client."""
     reports = []
+    inferred_features = expected_features
     for client_id in sorted(clients):
         data = clients[client_id]
         X, y = data["X"], data["y"]
-        if X.ndim != 2 or X.shape[1] != expected_features:
-            raise ValueError(f"Client {client_id}: expected X shape (N, {expected_features}), got {X.shape}")
+        if X.ndim != 2 or X.shape[1] == 0:
+            raise ValueError(f"Client {client_id}: expected 2D X with >0 features, got {X.shape}")
+        if inferred_features is None:
+            inferred_features = int(X.shape[1])
+        elif X.shape[1] != inferred_features:
+            raise ValueError(f"Client {client_id}: expected X shape (N, {inferred_features}), got {X.shape}")
         if len(X) != len(y) or len(X) == 0:
             raise ValueError(f"Client {client_id}: invalid sample count X={len(X)}, y={len(y)}")
         if not np.isfinite(X).all():

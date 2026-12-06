@@ -45,7 +45,20 @@ dataset:
   name: MIT-BIH
   raw_dir: data/mitbih
   processed_dir: data/processed
+  pantomkins_dir: data/pantomkinsprocessed
+  variants_dir: data/processed_variants
   sampling_frequency: 360
+  exclude_records:
+    - "102"
+    - "104"
+    - "107"
+    - "217"
+
+rr_features:
+  local_window: 10
+
+pantomkins:
+  tolerance_seconds: 0.15
 
 channel:
   preferred: MLII

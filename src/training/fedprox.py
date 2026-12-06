@@ -28,6 +28,9 @@ def run_fedprox(
     class_weights="sqrt_inv",
     lr_scheduler_config=None,
     num_classes=5,
+    loss_type="cross_entropy",
+    focal_gamma=2.0,
+    ignore_q_loss=True,
 ):
     """Run synchronous FedProx training via `FederatedServer`."""
     return run_federated_training(
@@ -52,4 +55,7 @@ def run_fedprox(
         class_weights=class_weights,
         lr_scheduler_config=lr_scheduler_config,
         num_classes=num_classes,
+        loss_type=loss_type,
+        focal_gamma=focal_gamma,
+        ignore_q_loss=ignore_q_loss,
     )

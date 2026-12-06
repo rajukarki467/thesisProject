@@ -47,13 +47,16 @@ class TrainingConfig:
     label_smoothing: float = 0.0
     grad_clip_norm: float | None = None
     class_weights: str | bool | None = "sqrt_inv"
+    loss_type: str = "cross_entropy"
+    focal_gamma: float = 2.0
+    ignore_q_loss: bool = True
     lr_scheduler: dict | None = field(
         default_factory=lambda: {"type": "cosine", "min_lr": 5.0e-5}
     )
     early_stopping: dict | None = field(
         default_factory=lambda: {
             "enabled": True,
-            "monitor": "val_accuracy",
+            "monitor": "val_macro_f1_nsv",
             "mode": "max",
             "patience": 15,
             "min_delta": 0.001,
@@ -85,7 +88,7 @@ class TrainingConfig:
         else:
             early_stopping = {
                 "enabled": True,
-                "monitor": "val_accuracy",
+                "monitor": "val_macro_f1_nsv",
                 "mode": "max",
                 "patience": 15,
                 "min_delta": 0.001,
@@ -101,6 +104,9 @@ class TrainingConfig:
             label_smoothing=float(training.get("label_smoothing", 0.0)),
             grad_clip_norm=float(grad_clip) if grad_clip is not None else None,
             class_weights=training.get("class_weights", "sqrt_inv"),
+            loss_type=str(training.get("loss_type", "cross_entropy")),
+            focal_gamma=float(training.get("focal_gamma", 2.0)),
+            ignore_q_loss=bool(training.get("ignore_q_loss", True)),
             lr_scheduler=lr_scheduler,
             early_stopping=early_stopping,
         )
@@ -171,6 +177,32 @@ def main():
         help="Skip refreshing results/final_evaluation/ after this run."
     )
 
+    parser.add_argument(
+        "--skip-test",
+        action="store_true",
+        help="Do not load or evaluate test.npz (use during validation-only tuning)."
+    )
+
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Optional random seed override."
+    )
+
+    parser.add_argument(
+        "--num-rounds",
+        type=int,
+        default=None,
+        help="Optional communication rounds override (e.g., 2 for smoke tests)."
+    )
+
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Optional output directory override."
+    )
+
     args = parser.parse_args()
 
     dataset = args.dataset
@@ -219,11 +251,11 @@ def main():
     model_cfg = config["model"]
     training_cfg = TrainingConfig.from_dict(training, exp=exp)
 
-    seed = exp["seed"]
+    seed = int(args.seed if args.seed is not None else exp["seed"])
     set_seed(seed)
 
     num_clients = exp["num_clients"]
-    num_rounds = int(exp.get("num_rounds", 50))
+    num_rounds = int(args.num_rounds if args.num_rounds is not None else exp.get("num_rounds", 50))
 
     algorithm = str(
         fed.get("algorithm", "fedavg")
@@ -318,6 +350,7 @@ def main():
         num_clients=num_clients,
         batch_size=batch_size,
         pin_memory=device.startswith("cuda"),
+        include_test=not args.skip_test,
     )
 
     clients = data["clients"]
@@ -358,12 +391,15 @@ def main():
     model_name = model_cfg["name"].upper()
 
     output_dir = (
-        project_root
+        Path(args.output_dir)
+        if args.output_dir
+        else project_root
         / "results"
         / dataset
         / model_name
         / algorithm.upper()
         / f"alpha_{alpha}"
+        / f"seed_{seed}"
     )
 
     print("\nOutput Directory")
@@ -394,6 +430,9 @@ def main():
         "class_weights": training_cfg.class_weights,
         "lr_scheduler_config": training_cfg.lr_scheduler,
         "num_classes": int(model_cfg["output_dim"]),
+        "loss_type": training_cfg.loss_type,
+        "focal_gamma": training_cfg.focal_gamma,
+        "ignore_q_loss": training_cfg.ignore_q_loss,
     }
 
     # --------------------------------------------------

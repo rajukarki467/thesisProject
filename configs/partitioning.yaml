@@ -3,7 +3,7 @@
 
 project:
   seed: 42
-  expected_records: 48
+  expected_records: 44
   class_names: ["N", "S", "V", "F", "Q"]
   class_mapping:
     N: 0
@@ -17,8 +17,9 @@ datasets:
   pantomkins: "data/pantomkinsprocessed/mitbih_preprocessed.npz"
 
 split:
-  # These are record counts, not patient-group counts.
-  train_records: 33
+  # These are record counts, not patient-group counts (44 non-paced MIT-BIH records).
+  exclude_records: ["102", "104", "107", "217"]
+  train_records: 29
   validation_records: 7
   test_records: 8
   # MIT-BIH records 201 and 202 belong to the same patient.

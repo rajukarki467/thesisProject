@@ -1,15 +1,15 @@
 model:
-  name: efficientkan          # or fastkan
-  input_dim: 32
+  name: efficientkan
+  input_dim: 130
   hidden_dims: [16, 8]
   output_dim: 5
   grid_size: 5
   spline_order: 3
-  grid_range: [-2, 2]         # ← tighten unless you verified inputs span [-5,5]
+  grid_range: [-8, 8]
 
 federated:
-  algorithm: fedprox
-  proximal_mu: 0.01
+  algorithm: fedavg
+  proximal_mu: 0.0
 
 training:
   learning_rate: 0.0005
@@ -23,7 +23,7 @@ training:
   class_weights: sqrt_inv
   early_stopping:
     enabled: true
-    monitor: val_accuracy
+    monitor: val_macro_f1_nsv
     mode: max
     patience: 15
     min_delta: 0.001

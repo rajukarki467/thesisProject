@@ -30,6 +30,7 @@ def create_model(config, device=None, dropout=None):
             hidden_dims=hidden_dimskan,
             output_dim=output_dim,
             grid_size=config.get("grid_size", 5),
+            grid_range=config.get("grid_range", [-2.0, 2.0]),
             dropout=dropout_rate,
         )
 

@@ -1,7 +1,7 @@
-"""Run the complete configuration-driven MIT-BIH partitioning pipeline.
+"""Run the configuration-driven MIT-BIH partitioning pipeline inside `runs/<RUN_ID>/`.
 
 Run from the project root:
-    python -m src.partitioning.run_partitioning
+    python -m src.partitioning.run_partitioning --variant C_130 --input-dir data/processed_variants
 """
 from __future__ import annotations
 
@@ -12,18 +12,36 @@ from pathlib import Path
 import numpy as np
 import yaml
 
-from .patient_split import (
-    create_patient_splits, load_splits, save_splits, normalize_record_id,
+from src.utils.run_context import (
+    VARIANT_INPUT_DIMS,
+    check_overwrite_guard,
+    format_cli_command,
+    get_git_commit,
+    get_run_paths,
+    resolve_run_id,
+    update_latest_run,
+    utc_now_iso,
+    write_json,
+    write_yaml,
 )
+
 from .dirichlet_partition import (
-    calculate_patient_histograms, dirichlet_patient_partition,
+    calculate_patient_histograms,
+    dirichlet_patient_partition,
     print_client_distributions,
 )
 from .partition_analysis import (
-    save_record_class_csv, save_client_class_csv,
-    save_heterogeneity_csv, validate_client_mapping,
+    save_client_class_csv,
+    save_heterogeneity_csv,
+    save_record_class_csv,
+    validate_client_mapping,
 )
-
+from .patient_split import (
+    create_patient_splits,
+    load_splits,
+    normalize_record_id,
+    save_splits,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = ROOT / "configs" / "partitioning.yaml"
@@ -73,7 +91,7 @@ def normalize_record_array(record_ids: np.ndarray) -> np.ndarray:
     return np.asarray(normalized, dtype=str)
 
 
-def load_dataset(name: str, path: Path, class_mapping: dict[str, int]) -> dict:
+def load_dataset(name: str, path: Path, class_mapping: dict[str, int], expected_dim: int | None = None) -> dict:
     if not path.exists():
         raise FileNotFoundError(f"Dataset '{name}' not found: {path}")
 
@@ -88,6 +106,10 @@ def load_dataset(name: str, path: Path, class_mapping: dict[str, int]) -> dict:
 
     if X.ndim != 2:
         raise ValueError(f"{name}: X must be 2-D; got shape {X.shape}")
+    if expected_dim is not None and X.shape[1] != expected_dim:
+        raise ValueError(
+            f"{name}: expected {expected_dim} features for selected variant, got {X.shape[1]} in {path}"
+        )
     if not (len(X) == len(y) == len(record_ids)):
         raise ValueError(f"{name}: X, y and record_ids lengths do not match.")
     if not np.isfinite(X).all():
@@ -144,37 +166,107 @@ def save_client_mapping(
     return client_records
 
 
+def _resolve_input_dataset_paths(
+    input_dir: str | None,
+    run_paths: dict[str, Path],
+    variant: str,
+    dataset_names: list[str],
+) -> dict[str, Path]:
+    """Resolve input NPZ files from explicit `--input-dir` or `runs/<RUN_ID>/data/`."""
+    if input_dir:
+        base = Path(input_dir)
+        if not base.is_absolute():
+            base = ROOT / base
+        resolved = {}
+        for name in dataset_names:
+            candidate = base / name / f"{variant}.npz"
+            if not candidate.is_file():
+                raise FileNotFoundError(
+                    f"Missing preprocessed NPZ for '{name}' ({variant}) under --input-dir: {candidate}"
+                )
+            resolved[name] = candidate
+        return resolved
+
+    run_variants_dir = run_paths["data_dir"] / "processed_variants"
+    resolved = {}
+    for name in dataset_names:
+        candidate = run_variants_dir / name / f"{variant}.npz"
+        if not candidate.is_file():
+            raise FileNotFoundError(
+                f"Preprocessed NPZ not found in run folder: {candidate}. "
+                "Either run preprocessing with the same --run-id first, or pass "
+                "--input-dir data/processed_variants."
+            )
+        resolved[name] = candidate
+    return resolved
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Partition MIT-BIH datasets by patient and Dirichlet alpha.")
+    parser = argparse.ArgumentParser(
+        description="Partition MIT-BIH datasets by patient and Dirichlet alpha inside runs/<RUN_ID>/."
+    )
+    parser.add_argument("--run-id", default=None, help="Shared RUN_ID (or set RUN_ID env var).")
+    parser.add_argument("--run-label", default=None, help="Optional label when auto-generating RUN_ID.")
     parser.add_argument(
         "--variant",
+        default="C_130",
+        choices=sorted(VARIANT_INPUT_DIMS),
+        help="Feature variant to partition: A_32 (32), B_34 (34), or C_130 (130) (default: C_130).",
+    )
+    parser.add_argument(
+        "--input-dir",
         default=None,
-        help="Optional variant under data/processed_variants/<dataset>/<variant>.npz (e.g., A_32, B_34, C_130).",
+        help="Optional explicit preprocessed variants directory (containing <dataset>/<variant>.npz).",
+    )
+    parser.add_argument(
+        "--split-file",
+        default=None,
+        help="Optional explicit patient_splits.json path (read-only reference if outside run dir).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Optional partition output directory override (default: runs/<RUN_ID>/partitions/<variant>).",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow overwriting existing partition outputs in target directory.",
     )
     args = parser.parse_args()
 
+    start_time = utc_now_iso()
     cfg = load_config(CONFIG_PATH)
     seed = int(cfg["project"]["seed"])
     class_names = list(cfg["project"]["class_names"])
     class_mapping = {str(k): int(v) for k, v in cfg["project"]["class_mapping"].items()}
     class_count = len(class_names)
     paired_records = cfg["split"]["paired_records"]
+    expected_dim = VARIANT_INPUT_DIMS[args.variant]
 
-    if args.variant:
-        dataset_paths = {
-            name: ROOT / "data" / "processed_variants" / name / f"{args.variant}.npz"
-            for name in cfg["datasets"]
-        }
-        output_root = ROOT / "data" / "partitions_variants" / args.variant
-    else:
-        dataset_paths = {
-            name: ROOT / relative_path
-            for name, relative_path in cfg["datasets"].items()
-        }
-        output_root = ROOT / cfg["federated"]["output_dir"]
+    run_id = resolve_run_id(cli_run_id=args.run_id, run_label=args.run_label, project_root=ROOT)
+    run_paths = get_run_paths(ROOT, run_id, create=True)
 
+    output_root = (
+        Path(args.output_dir)
+        if args.output_dir
+        else (run_paths["partitions_dir"] / args.variant)
+    )
+    check_overwrite_guard(
+        target_dir=output_root,
+        overwrite=args.overwrite,
+        label=f"Partition outputs for RUN_ID={run_id} ({args.variant})",
+    )
+
+    dataset_paths = _resolve_input_dataset_paths(
+        input_dir=args.input_dir,
+        run_paths=run_paths,
+        variant=args.variant,
+        dataset_names=list(cfg["datasets"]),
+    )
+    print(f"RUN_ID: {run_id} | Variant: {args.variant} (expected_dim={expected_dim})")
     datasets = {
-        name: load_dataset(name, path, class_mapping)
+        name: load_dataset(name, path, class_mapping, expected_dim=expected_dim)
         for name, path in dataset_paths.items()
     }
 
@@ -187,10 +279,28 @@ def main() -> None:
         if records != standard_records:
             raise ValueError(f"{name}: record inventory differs from standard dataset.")
 
-    split_path = ROOT / cfg["split"]["split_file"]
-    if cfg["split"].get("reuse_existing", True) and split_path.exists():
-        splits = load_splits(split_path, paired_records)
-        print(f"\nReusing existing patient split: {split_path.relative_to(ROOT)}")
+    run_split_path = run_paths["partitions_dir"] / "patient_splits.json"
+    cfg_ref_split = ROOT / cfg["split"]["split_file"]
+    explicit_split = Path(args.split_file) if args.split_file else None
+    if explicit_split is not None and not explicit_split.is_absolute():
+        explicit_split = ROOT / explicit_split
+
+    if explicit_split is not None:
+        if not explicit_split.is_file():
+            raise FileNotFoundError(f"Explicit split file not found: {explicit_split}")
+        splits = load_splits(explicit_split, paired_records)
+        split_source = str(explicit_split)
+        save_splits(splits, run_split_path)
+        print(f"\nLoaded explicit patient split: {explicit_split} -> {run_split_path.relative_to(ROOT)}")
+    elif cfg["split"].get("reuse_existing", True) and run_split_path.exists():
+        splits = load_splits(run_split_path, paired_records)
+        split_source = str(run_split_path)
+        print(f"\nReusing run patient split: {run_split_path.relative_to(ROOT)}")
+    elif cfg["split"].get("reuse_existing", True) and cfg_ref_split.exists():
+        splits = load_splits(cfg_ref_split, paired_records)
+        split_source = str(cfg_ref_split)
+        save_splits(splits, run_split_path)
+        print(f"\nCopied reference patient split: {cfg_ref_split.relative_to(ROOT)} -> {run_split_path.relative_to(ROOT)}")
     else:
         splits = create_patient_splits(
             record_ids=datasets["standard"]["record_ids"],
@@ -200,13 +310,13 @@ def main() -> None:
             seed=seed,
             paired_records=paired_records,
         )
-        save_splits(splits, split_path)
-        print(f"\nCreated patient split: {split_path.relative_to(ROOT)}")
+        save_splits(splits, run_split_path)
+        split_source = f"generated(seed={seed})"
+        print(f"\nCreated patient split: {run_split_path.relative_to(ROOT)}")
 
-    # Check the stored split matches the current record inventory and configured sizes.
     all_split_records = set(splits["train"] + splits["validation"] + splits["test"])
     if all_split_records != standard_records:
-        raise ValueError("Existing patient_splits.json does not match the current dataset inventory.")
+        raise ValueError("patient_splits.json does not match the current dataset inventory.")
     expected_sizes = {
         "train": int(cfg["split"]["train_records"]),
         "validation": int(cfg["split"]["validation_records"]),
@@ -230,11 +340,9 @@ def main() -> None:
                 method_dir / "record_class_distribution.csv",
             )
 
-    # Build grouped patient histograms using the configured reference dataset.
     reference_name = cfg["federated"].get("mapping_reference_dataset", "standard")
     if reference_name not in datasets:
         raise ValueError(f"Unknown mapping_reference_dataset: {reference_name}")
-    reference = datasets[reference_name]
     histograms_by_method = {
         method: calculate_patient_histograms(
             ds["y"], ds["record_ids"], splits["train"],
@@ -282,13 +390,36 @@ def main() -> None:
                     method_dir / "client_heterogeneity.csv",
                 )
 
+    git_info = get_git_commit(ROOT)
+    write_yaml(run_paths["logs_dir"] / "partitioning_config.yaml", cfg)
+    manifest = {
+        "stage": "partitioning",
+        "run_id": run_id,
+        "start_time_utc": start_time,
+        "completed_time_utc": utc_now_iso(),
+        "command": format_cli_command(),
+        "seed": seed,
+        "feature_variant": args.variant,
+        "expected_input_dim": expected_dim,
+        "input_datasets": {k: str(v) for k, v in dataset_paths.items()},
+        "split_source": split_source,
+        "run_split_file": str(run_split_path),
+        "output_dir": str(output_root),
+        "git": git_info,
+        "config": cfg,
+    }
+    write_json(run_paths["logs_dir"] / f"partitioning_manifest_{args.variant}.json", manifest)
+    update_latest_run(ROOT, run_id)
+
     print("\n" + "=" * 65)
     print("PARTITIONING COMPLETED")
+    print(f"RUN_ID          : {run_id}")
+    print(f"Variant         : {args.variant}")
     print(f"Output directory: {output_root}")
-    print(f"Patient split file: {split_path}")
-    print(f"Methods: {', '.join(datasets)}")
-    print(f"Clients: {cfg['federated']['num_clients']}")
-    print(f"Alpha values: {cfg['federated']['dirichlet_alphas']}")
+    print(f"Patient split   : {run_split_path}")
+    print(f"Methods         : {', '.join(datasets)}")
+    print(f"Clients         : {cfg['federated']['num_clients']}")
+    print(f"Alpha values    : {cfg['federated']['dirichlet_alphas']}")
     print("=" * 65)
 
 

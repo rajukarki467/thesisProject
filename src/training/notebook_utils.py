@@ -1,4 +1,4 @@
-"""Shared loading, summary, and plotting helpers for experiment notebooks (04-08)."""
+"""Shared loading, summary, and plotting helpers for experiment notebooks (04-10)."""
 
 import json
 from pathlib import Path
@@ -6,6 +6,8 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+
+from src.utils.run_context import method_dir_name, resolve_eval_run_dir
 
 DATASETS = ("standard", "pantomkins")
 ALPHAS = (0.1, 0.5, 1.0)
@@ -19,8 +21,71 @@ def resolve_project_root(default="/home/raju/thesisProject") -> Path:
     return root
 
 
-def experiment_dir(project_root: Path, dataset: str, model_name: str, algorithm: str, alpha: float) -> Path:
-    return Path(project_root) / "results" / dataset / model_name / algorithm / f"alpha_{alpha}"
+def resolve_notebook_run(
+    project_root: Path,
+    run_id: str | None = None,
+    variant: str | None = None,
+    seed: int | None = None,
+) -> tuple[str, dict[str, Path], str, int | None]:
+    """Resolve one `runs/<RUN_ID>/` folder and unambiguous `(variant, seed)` for notebooks."""
+    rid, run_paths = resolve_eval_run_dir(project_root, run_id=run_id)
+    results_dir = run_paths["results_dir"]
+    if not results_dir.is_dir():
+        raise FileNotFoundError(f"No results directory in run {rid}: {results_dir}")
+
+    variants = sorted(p.name for p in results_dir.iterdir() if p.is_dir())
+    if not variants:
+        raise FileNotFoundError(f"No variant directories under {results_dir}")
+    if variant is None:
+        if len(variants) > 1:
+            raise ValueError(
+                f"Multiple variants found in RUN_ID={rid}: {variants}. "
+                "Set VARIANT explicitly to avoid mixing runs."
+            )
+        selected_variant = variants[0]
+    else:
+        selected_variant = variant
+
+    var_dir = results_dir / selected_variant
+    seeds = sorted(
+        {
+            int(p.name.split("_", 1)[1])
+            for p in var_dir.glob("*/*/alpha_*/seed_*")
+            if p.is_dir() and p.name.startswith("seed_")
+        }
+    )
+    if seed is None and len(seeds) > 1:
+        raise ValueError(
+            f"Multiple seeds found under {var_dir}: {seeds}. "
+            "Set SEED explicitly to avoid mixing runs."
+        )
+    selected_seed = seed if seed is not None else (seeds[0] if seeds else None)
+    return rid, run_paths, selected_variant, selected_seed
+
+
+def experiment_dir(
+    project_root: Path,
+    dataset: str,
+    model_name: str,
+    algorithm: str,
+    alpha: float,
+    run_id: str | None = None,
+    variant: str | None = None,
+    seed: int | None = None,
+) -> Path:
+    _, run_paths, resolved_variant, resolved_seed = resolve_notebook_run(
+        project_root, run_id=run_id, variant=variant, seed=seed
+    )
+    if resolved_seed is None:
+        raise FileNotFoundError(f"No seed_* directory found under {run_paths['results_dir'] / resolved_variant}")
+    return (
+        run_paths["results_dir"]
+        / resolved_variant
+        / dataset
+        / method_dir_name(model_name, algorithm)
+        / f"alpha_{alpha}"
+        / f"seed_{resolved_seed}"
+    )
 
 
 def find_column(df: pd.DataFrame, candidates: list[str]) -> str | None:
@@ -30,8 +95,22 @@ def find_column(df: pd.DataFrame, candidates: list[str]) -> str | None:
     return None
 
 
-def load_model_experiments(project_root: Path, model_name: str, algorithm: str) -> tuple[dict, pd.DataFrame]:
-    """Load all dataset/alpha artifacts for a (model, algorithm) pair and build a summary table."""
+def load_model_experiments(
+    project_root: Path,
+    model_name: str,
+    algorithm: str,
+    run_id: str | None = None,
+    variant: str | None = None,
+    seed: int | None = None,
+) -> tuple[dict, pd.DataFrame]:
+    """Load all dataset/alpha artifacts for a (model, algorithm) pair within one chosen RUN_ID."""
+    rid, run_paths, resolved_variant, resolved_seed = resolve_notebook_run(
+        project_root, run_id=run_id, variant=variant, seed=seed
+    )
+    if resolved_seed is None:
+        raise FileNotFoundError(f"No seed_* experiments found in RUN_ID={rid} ({resolved_variant})")
+    print(f"RUN_ID={rid} | variant={resolved_variant} | seed={resolved_seed}")
+
     results = {}
     summary_rows = []
     required = [
@@ -44,7 +123,14 @@ def load_model_experiments(project_root: Path, model_name: str, algorithm: str) 
 
     for ds in DATASETS:
         for alpha in ALPHAS:
-            exp_dir = experiment_dir(project_root, ds, model_name, algorithm, alpha)
+            exp_dir = (
+                run_paths["results_dir"]
+                / resolved_variant
+                / ds
+                / method_dir_name(model_name, algorithm)
+                / f"alpha_{alpha}"
+                / f"seed_{resolved_seed}"
+            )
             ok = all((exp_dir / rel).is_file() for rel in required)
             print(f"{'DONE   ' if ok else 'MISSING'}  {ds:10s} | alpha={alpha} | {exp_dir}")
 

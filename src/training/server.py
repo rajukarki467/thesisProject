@@ -337,7 +337,9 @@ class FederatedServer:
         loss_type: str = "cross_entropy",
         focal_gamma: float = 2.0,
         ignore_q_loss: bool = True,
+        run_metadata: dict | None = None,
     ):
+        self.run_metadata = dict(run_metadata) if run_metadata else {}
         self.algorithm = algorithm.lower()
         if self.algorithm not in ("fedavg", "fedprox"):
             raise ValueError(f"Unsupported algorithm: {algorithm}")
@@ -970,6 +972,8 @@ class FederatedServer:
         )
 
         metadata = {
+            **self.run_metadata,
+            "completed_time_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "algorithm": self.algorithm,
             "proximal_mu": self.proximal_mu,
             "num_rounds": self.num_rounds,
@@ -1092,6 +1096,7 @@ def run_federated_training(
     loss_type="cross_entropy",
     focal_gamma=2.0,
     ignore_q_loss=True,
+    run_metadata=None,
 ):
     """Convenience wrapper to instantiate `FederatedServer` and run training."""
     server = FederatedServer(
@@ -1119,5 +1124,6 @@ def run_federated_training(
         loss_type=loss_type,
         focal_gamma=focal_gamma,
         ignore_q_loss=ignore_q_loss,
+        run_metadata=run_metadata,
     )
     return server.run()

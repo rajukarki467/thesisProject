@@ -14,6 +14,11 @@ from sklearn.metrics import confusion_matrix, f1_score
 
 from src.models.common.device import resolve_device
 from src.models.common.model_factory import create_model
+from src.utils.run_context import (
+    check_overwrite_guard,
+    method_dir_name,
+    resolve_eval_run_dir,
+)
 
 AAMI_CLASSES = ["N", "S", "V", "F", "Q"]
 DATASETS = ("standard", "pantomkins")
@@ -347,42 +352,109 @@ def _load_state_dict(path: Path, device="cpu"):
         return torch.load(path, map_location=device)
 
 
-def _discover_experiments(results_dir: Path) -> list[dict]:
+def _discover_experiments(
+    results_dir: Path,
+    variant: str | None = None,
+    seed: int | None = None,
+) -> tuple[str | None, int | None, list[dict]]:
+    """Discover experiments inside a single `runs/<RUN_ID>/results/` directory without mixing runs."""
+    if not results_dir.is_dir():
+        return variant, seed, []
+
+    found_variants = sorted(p.name for p in results_dir.iterdir() if p.is_dir())
+    if not found_variants:
+        return variant, seed, []
+
+    if variant is None:
+        if len(found_variants) > 1:
+            raise ValueError(
+                f"Multiple feature variants found in {results_dir}: {found_variants}. "
+                "Specify --variant to avoid mixing feature dimensions."
+            )
+        selected_variant = found_variants[0]
+    else:
+        selected_variant = variant
+
+    var_dir = results_dir / selected_variant
+    if not var_dir.is_dir():
+        return selected_variant, seed, []
+
+    found_seeds: set[int] = set()
     exps = []
     for ds in DATASETS:
         for model in MODELS:
             for algo in ALGOS:
                 if model == "FMLP" and algo == "FEDPROX":
                     continue
+                method = method_dir_name(model, algo)
                 for alpha in ALPHAS:
-                    exp_dir = results_dir / ds / model / algo / f"alpha_{alpha}"
-                    if exp_dir.exists():
+                    alpha_dir = var_dir / ds / method / f"alpha_{alpha}"
+                    if not alpha_dir.is_dir():
+                        continue
+                    if seed is not None:
+                        cand = alpha_dir / f"seed_{seed}"
+                        seed_dirs = [cand] if cand.is_dir() else []
+                    else:
+                        seed_dirs = sorted(
+                            p for p in alpha_dir.iterdir()
+                            if p.is_dir() and p.name.startswith("seed_")
+                        )
+                    for sdir in seed_dirs:
+                        try:
+                            s_val = int(sdir.name.split("_", 1)[1])
+                        except ValueError:
+                            continue
+                        found_seeds.add(s_val)
                         exps.append(
                             {
+                                "variant": selected_variant,
                                 "dataset": ds,
                                 "model": model,
                                 "algo": algo,
+                                "method": method,
                                 "alpha": alpha,
-                                "path": exp_dir,
+                                "seed": s_val,
+                                "path": sdir,
                             }
                         )
-    return exps
+
+    if seed is None and len(found_seeds) > 1:
+        raise ValueError(
+            f"Multiple seeds found under {var_dir}: {sorted(found_seeds)}. "
+            "Specify --seed to avoid mixing seeds in comparison plots."
+        )
+    selected_seed = seed if seed is not None else (next(iter(found_seeds)) if found_seeds else None)
+    return selected_variant, selected_seed, exps
 
 
-def generate_all_comparisons(project_root: str | Path | None = None) -> dict:
-    """Scan `results/` and regenerate all `results/final_evaluation/` tables and plots."""
+def generate_all_comparisons(
+    project_root: str | Path | None = None,
+    run_id: str | None = None,
+    variant: str | None = None,
+    seed: int | None = None,
+    overwrite: bool = True,
+) -> dict:
+    """Scan a single `runs/<RUN_ID>/results/` and write tables/plots inside that run."""
     root = Path(project_root) if project_root else Path(__file__).resolve().parents[2]
-    results_dir = root / "results"
-    out_dir = results_dir / "final_evaluation"
+    resolved_run_id, run_paths = resolve_eval_run_dir(root, run_id=run_id)
+    results_dir = run_paths["results_dir"]
+    out_dir = run_paths["plots_dir"] / "final_evaluation"
     plots_dir = out_dir / "plots"
     tables_dir = out_dir / "tables"
+    check_overwrite_guard(
+        target_dir=out_dir,
+        overwrite=overwrite,
+        label=f"Final evaluation outputs for RUN_ID={resolved_run_id}",
+    )
     plots_dir.mkdir(parents=True, exist_ok=True)
     tables_dir.mkdir(parents=True, exist_ok=True)
 
-    all_exps = _discover_experiments(results_dir)
+    selected_variant, selected_seed, all_exps = _discover_experiments(
+        results_dir, variant=variant, seed=seed
+    )
     if not all_exps:
-        print("No completed experiments found under results/.")
-        return {"experiments": 0}
+        print(f"No completed experiments found under {results_dir}.")
+        return {"run_id": resolved_run_id, "experiments": 0}
 
     summary_rows = []
     f1_rows = []
@@ -403,6 +475,9 @@ def generate_all_comparisons(project_root: str | Path | None = None) -> dict:
         cs_path = exp_path / "logs" / "client_summary.csv"
 
         row = {
+            "Run_ID": resolved_run_id,
+            "Variant": exp["variant"],
+            "Seed": exp["seed"],
             "Dataset": ds,
             "Model": model_name,
             "Algorithm": algo,
@@ -424,6 +499,7 @@ def generate_all_comparisons(project_root: str | Path | None = None) -> dict:
             "Test_Loss": None,
         }
 
+        meta = {}
         if meta_path.is_file():
             meta = json.loads(meta_path.read_text())
             row["Parameters"] = meta.get("model_parameters", meta.get("parameters"))
@@ -486,13 +562,20 @@ def generate_all_comparisons(project_root: str | Path | None = None) -> dict:
         if weights_path.is_file() and cfg_path.is_file():
             try:
                 if ds not in val_cache:
-                    val_npz = np.load(root / "data" / "partitions" / ds / "validation.npz")
+                    part_dir = meta.get("partitions_dir")
+                    val_path = (
+                        Path(part_dir) / "validation.npz"
+                        if part_dir
+                        else run_paths["partitions_dir"] / exp["variant"] / ds / "validation.npz"
+                    )
+                    val_npz = np.load(val_path)
                     val_cache[ds] = (
                         torch.tensor(val_npz["X"], dtype=torch.float32),
                         val_npz["y"].astype(np.int64),
                     )
                 X_val, y_val = val_cache[ds]
-                cfg = yaml.safe_load(cfg_path.read_text())
+                resolved_cfg_path = exp_path / "logs" / "resolved_config.yaml"
+                cfg = yaml.safe_load((resolved_cfg_path if resolved_cfg_path.is_file() else cfg_path).read_text())
                 dropout = float(
                     cfg.get("model", {}).get(
                         "dropout",
@@ -755,4 +838,10 @@ def generate_all_comparisons(project_root: str | Path | None = None) -> dict:
                     plt.close(fig)
 
     print(f"Updated final evaluation tables and plots in {out_dir}")
-    return {"experiments": len(all_exps), "out_dir": str(out_dir)}
+    return {
+        "run_id": resolved_run_id,
+        "variant": selected_variant,
+        "seed": selected_seed,
+        "experiments": len(all_exps),
+        "out_dir": str(out_dir),
+    }

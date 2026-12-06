@@ -31,6 +31,7 @@ def run_fedprox(
     loss_type="cross_entropy",
     focal_gamma=2.0,
     ignore_q_loss=True,
+    run_metadata=None,
 ):
     """Run synchronous FedProx training via `FederatedServer`."""
     return run_federated_training(
@@ -58,4 +59,5 @@ def run_fedprox(
         loss_type=loss_type,
         focal_gamma=focal_gamma,
         ignore_q_loss=ignore_q_loss,
+        run_metadata=run_metadata,
     )

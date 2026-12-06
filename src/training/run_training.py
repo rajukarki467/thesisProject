@@ -15,6 +15,21 @@ from src.models.common.model_factory import create_model
 from src.training.dataset_loader import load_federated_data
 from src.training.fedavg import run_fedavg
 from src.training.fedprox import run_fedprox
+from src.utils.run_context import (
+    VARIANT_INPUT_DIMS,
+    check_overwrite_guard,
+    clean_experiment_stale_files,
+    format_cli_command,
+    get_git_commit,
+    get_run_paths,
+    method_dir_name,
+    resolve_run_id,
+    update_latest_run,
+    utc_now_iso,
+    validate_variant_and_dim,
+    write_json,
+    write_yaml,
+)
 
 
 # --------------------------------------------------
@@ -203,17 +218,52 @@ def main():
         help="Optional output directory override."
     )
 
+    parser.add_argument(
+        "--run-id",
+        default=None,
+        help="Shared RUN_ID for runs/<RUN_ID>/ isolation (or set RUN_ID env var)."
+    )
+
+    parser.add_argument(
+        "--run-label",
+        default=None,
+        help="Optional label appended when auto-generating RUN_ID."
+    )
+
+    parser.add_argument(
+        "--variant",
+        default=None,
+        choices=sorted(VARIANT_INPUT_DIMS),
+        help="Feature variant (A_32, B_34, C_130). Defaults to variant matching config input_dim."
+    )
+
+    parser.add_argument(
+        "--partitions-dir",
+        default=None,
+        help="Optional explicit partitions directory (containing <dataset>/alpha_<alpha>/). "
+             "Defaults to runs/<RUN_ID>/partitions/<variant>."
+    )
+
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow overwriting existing outputs in the target experiment directory."
+    )
+
     args = parser.parse_args()
 
+    start_time = utc_now_iso()
     dataset = args.dataset
     alpha = args.alpha
     device = resolve_device(args.device)
 
-    # --------------------------------------------------
-    # 5. Project paths
-    # --------------------------------------------------
-
     project_root = Path(__file__).resolve().parents[2]
+    run_id = resolve_run_id(
+        cli_run_id=args.run_id,
+        run_label=args.run_label,
+        project_root=project_root,
+    )
+    run_paths = get_run_paths(project_root, run_id, create=True)
 
     base_config_path = (
         project_root
@@ -249,7 +299,15 @@ def main():
     training = config["training"]
     fed = config["federated"]
     model_cfg = config["model"]
+    data_cfg = config.get("data", {})
     training_cfg = TrainingConfig.from_dict(training, exp=exp)
+
+    input_dim = int(model_cfg["input_dim"])
+    if "input_dim" in data_cfg and int(data_cfg["input_dim"]) != input_dim:
+        raise ValueError(
+            f"Config mismatch: data.input_dim={data_cfg['input_dim']} != model.input_dim={input_dim}."
+        )
+    variant = validate_variant_and_dim(args.variant, input_dim)
 
     seed = int(args.seed if args.seed is not None else exp["seed"])
     set_seed(seed)
@@ -295,6 +353,8 @@ def main():
     print("\nExperiment Configuration")
     print("-" * 75)
 
+    print(f"RUN_ID               : {run_id}")
+    print(f"Feature Variant      : {variant} (input_dim={input_dim})")
     print(f"Dataset              : {dataset}")
     print(f"Model                : {model_cfg['name']}")
     print(f"Algorithm            : {algorithm.upper()}")
@@ -339,10 +399,50 @@ def main():
     )
 
     # --------------------------------------------------
-    # 9. Load federated data
+    # 9. Output directory & overwrite protection (before loading/training)
     # --------------------------------------------------
 
+    model_name = model_cfg["name"].upper()
+    method_name = method_dir_name(model_name, algorithm)
+
+    output_dir = (
+        Path(args.output_dir)
+        if args.output_dir
+        else run_paths["results_dir"]
+        / variant
+        / dataset
+        / method_name
+        / f"alpha_{alpha}"
+        / f"seed_{seed}"
+    )
+
+    check_overwrite_guard(
+        target_dir=output_dir,
+        overwrite=args.overwrite,
+        label=f"Experiment {variant}/{dataset}/{method_name}/alpha_{alpha}/seed_{seed}",
+    )
+    if args.overwrite and output_dir.exists():
+        clean_experiment_stale_files(output_dir)
+
+    if args.partitions_dir:
+        partitions_root = Path(args.partitions_dir)
+        if not partitions_root.is_absolute():
+            partitions_root = project_root / partitions_root
+    else:
+        partitions_root = run_paths["partitions_dir"] / variant
+        if not (partitions_root / dataset).is_dir():
+            alt_root = run_paths["partitions_dir"]
+            if (alt_root / dataset).is_dir():
+                partitions_root = alt_root
+            else:
+                raise FileNotFoundError(
+                    f"Partitions not found in run folder: {partitions_root / dataset}. "
+                    f"Run partitioning with --run-id {run_id} --variant {variant}, "
+                    f"or pass --partitions-dir data/partitions_variants/{variant}."
+                )
+
     print("\nLoading Federated Dataset...", flush=True)
+    print(f"Partitions Source    : {partitions_root}")
 
     data = load_federated_data(
         dataset_name=dataset,
@@ -351,6 +451,8 @@ def main():
         batch_size=batch_size,
         pin_memory=device.startswith("cuda"),
         include_test=not args.skip_test,
+        partitions_dir=partitions_root,
+        expected_input_dim=input_dim,
     )
 
     clients = data["clients"]
@@ -384,27 +486,38 @@ def main():
     print(f"Model Architecture   : {model_cfg['name']}")
     print(f"Total Parameters     : {total_parameters:,}")
 
-    # --------------------------------------------------
-    # 11. Output directory
-    # --------------------------------------------------
-
-    model_name = model_cfg["name"].upper()
-
-    output_dir = (
-        Path(args.output_dir)
-        if args.output_dir
-        else project_root
-        / "results"
-        / dataset
-        / model_name
-        / algorithm.upper()
-        / f"alpha_{alpha}"
-        / f"seed_{seed}"
-    )
-
     print("\nOutput Directory")
     print("-" * 75)
     print(output_dir)
+
+    resolved_config = dict(config)
+    resolved_config.setdefault("experiment", {})
+    resolved_config["experiment"] = {
+        **resolved_config["experiment"],
+        "run_id": run_id,
+        "feature_variant": variant,
+        "seed": seed,
+        "num_rounds": num_rounds,
+    }
+    git_info = get_git_commit(project_root)
+    cli_command = format_cli_command()
+    write_yaml(output_dir / "logs" / "resolved_config.yaml", resolved_config)
+
+    run_metadata = {
+        "run_id": run_id,
+        "feature_variant": variant,
+        "dataset": dataset,
+        "model_name": model_name,
+        "method": method_name,
+        "alpha": float(alpha),
+        "seed": seed,
+        "start_time_utc": start_time,
+        "command": cli_command,
+        "git": git_info,
+        "partitions_dir": data["partitions_dir"],
+        "input_dim": input_dim,
+        "resolved_config": resolved_config,
+    }
 
     # --------------------------------------------------
     # 12. Common training arguments
@@ -433,6 +546,7 @@ def main():
         "loss_type": training_cfg.loss_type,
         "focal_gamma": training_cfg.focal_gamma,
         "ignore_q_loss": training_cfg.ignore_q_loss,
+        "run_metadata": run_metadata,
     }
 
     # --------------------------------------------------
@@ -467,6 +581,8 @@ def main():
     print("\nExperiment Summary")
     print("-" * 75)
 
+    print(f"RUN_ID               : {run_id}")
+    print(f"Feature Variant      : {variant} (input_dim={input_dim})")
     print(f"Dataset              : {dataset}")
     print(f"Model                : {model_name}")
     print(f"Algorithm            : {algorithm.upper()}")
@@ -526,7 +642,27 @@ def main():
 
     if not args.skip_global_plots:
         from src.training.visualizer import generate_all_comparisons
-        generate_all_comparisons(project_root)
+        generate_all_comparisons(project_root, run_id=run_id)
+
+    write_json(
+        run_paths["logs_dir"] / f"train_{variant}_{dataset}_{method_name}_a{alpha}_s{seed}.json",
+        {
+            "stage": "training",
+            "run_id": run_id,
+            "feature_variant": variant,
+            "dataset": dataset,
+            "method": method_name,
+            "alpha": float(alpha),
+            "seed": seed,
+            "start_time_utc": start_time,
+            "completed_time_utc": utc_now_iso(),
+            "command": cli_command,
+            "git": git_info,
+            "partitions_dir": data["partitions_dir"],
+            "output_dir": str(output_dir),
+        },
+    )
+    update_latest_run(project_root, run_id)
 
     print("=" * 75)
 

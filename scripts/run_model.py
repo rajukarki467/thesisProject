@@ -1,4 +1,4 @@
-"""Sequential batch runner to train all federated models one by one."""
+"""Sequential batch runner to train federated models inside a shared `runs/<RUN_ID>/`."""
 
 import argparse
 import subprocess
@@ -6,12 +6,26 @@ import sys
 import time
 from pathlib import Path
 
+import yaml
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.models.common.device import resolve_device
 from src.training.visualizer import generate_all_comparisons
+from src.utils.run_context import (
+    VARIANT_INPUT_DIMS,
+    format_cli_command,
+    get_git_commit,
+    get_run_paths,
+    method_dir_name,
+    resolve_run_id,
+    update_latest_run,
+    utc_now_iso,
+    validate_variant_and_dim,
+    write_json,
+)
 
 MODEL_CONFIGS = {
     "fmlp": "fmlp.yaml",
@@ -35,7 +49,7 @@ ALPHAS = (0.1, 0.5, 1.0)
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Run all federated ECG experiments sequentially."
+        description="Run federated ECG experiments sequentially inside one RUN_ID."
     )
     parser.add_argument(
         "--models",
@@ -66,6 +80,44 @@ def parse_args():
         help="Target compute device (default: auto, uses cuda if available else cpu).",
     )
     parser.add_argument(
+        "--run-id",
+        default=None,
+        help="Shared RUN_ID for the whole batch (or set RUN_ID env var).",
+    )
+    parser.add_argument(
+        "--run-label",
+        default=None,
+        help="Optional label appended when auto-generating RUN_ID.",
+    )
+    parser.add_argument(
+        "--variant",
+        default=None,
+        choices=sorted(VARIANT_INPUT_DIMS),
+        help="Feature variant (A_32, B_34, C_130). Defaults to config input_dim.",
+    )
+    parser.add_argument(
+        "--partitions-dir",
+        default=None,
+        help="Optional explicit partitions directory (containing <dataset>/alpha_<alpha>/).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Optional random seed override applied to every run in the batch.",
+    )
+    parser.add_argument(
+        "--num-rounds",
+        type=int,
+        default=None,
+        help="Optional communication rounds override (e.g., 2 for smoke tests).",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow overwriting existing results inside the target RUN_ID.",
+    )
+    parser.add_argument(
         "--skip-existing",
         action="store_true",
         help="Skip runs that already have logs/experiment_metadata.json.",
@@ -78,20 +130,63 @@ def parse_args():
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Print planned commands without executing training.",
+        help="Print planned commands without executing training or creating files.",
     )
     return parser.parse_args()
 
 
-def expected_metadata_path(dataset: str, model_key: str, alpha: float) -> Path:
+def _resolve_batch_variant_and_seeds(
+    datasets: list[str],
+    models: list[str],
+    cli_variant: str | None,
+    cli_seed: int | None,
+) -> tuple[str, dict[str, int]]:
+    """Validate that all selected configs agree on `input_dim` and selected `--variant`."""
+    resolved_variant = cli_variant
+    seeds: dict[str, int] = {}
+
+    for ds in datasets:
+        base_cfg = yaml.safe_load(
+            (PROJECT_ROOT / "configs" / "training" / f"{ds}.yaml").read_text(encoding="utf-8")
+        )
+        seeds[ds] = int(cli_seed if cli_seed is not None else base_cfg["experiment"]["seed"])
+        base_dim = base_cfg.get("data", {}).get("input_dim")
+
+        for model_key in models:
+            model_cfg = yaml.safe_load(
+                (PROJECT_ROOT / "configs" / "training" / ds / MODEL_CONFIGS[model_key]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            dim = int(model_cfg["model"]["input_dim"])
+            if base_dim is not None and int(base_dim) != dim:
+                raise ValueError(
+                    f"Config mismatch in {ds}.yaml (data.input_dim={base_dim}) vs "
+                    f"{ds}/{MODEL_CONFIGS[model_key]} (model.input_dim={dim})."
+                )
+            v = validate_variant_and_dim(resolved_variant, dim)
+            resolved_variant = v
+
+    assert resolved_variant is not None
+    return resolved_variant, seeds
+
+
+def expected_metadata_path(
+    run_paths: dict[str, Path],
+    variant: str,
+    dataset: str,
+    model_key: str,
+    alpha: float,
+    seed: int,
+) -> Path:
     model_name, algorithm = MODEL_OUTPUT_DIRS[model_key]
     return (
-        PROJECT_ROOT
-        / "results"
+        run_paths["results_dir"]
+        / variant
         / dataset
-        / model_name
-        / algorithm
+        / method_dir_name(model_name, algorithm)
         / f"alpha_{alpha}"
+        / f"seed_{seed}"
         / "logs"
         / "experiment_metadata.json"
     )
@@ -99,7 +194,17 @@ def expected_metadata_path(dataset: str, model_key: str, alpha: float) -> Path:
 
 def main():
     args = parse_args()
+    start_time = utc_now_iso()
     selected_device = resolve_device(args.device)
+    variant, ds_seeds = _resolve_batch_variant_and_seeds(
+        args.datasets, args.models, args.variant, args.seed
+    )
+    run_id = resolve_run_id(
+        cli_run_id=args.run_id,
+        run_label=args.run_label,
+        project_root=PROJECT_ROOT,
+    )
+    run_paths = get_run_paths(PROJECT_ROOT, run_id, create=not args.dry_run)
 
     runs = [
         (model_key, dataset, alpha)
@@ -115,16 +220,22 @@ def main():
     failed = []
 
     print("=" * 75)
-    print(f"SEQUENTIAL FEDERATED TRAINING RUNNER ({total_runs} runs) | device={selected_device}")
+    print(
+        f"SEQUENTIAL FEDERATED TRAINING RUNNER ({total_runs} runs) | "
+        f"RUN_ID={run_id} | variant={variant} | device={selected_device}"
+    )
     print("=" * 75)
 
     for idx, (model_key, dataset, alpha) in enumerate(runs, start=1):
         config_file = MODEL_CONFIGS[model_key]
-        label = f"[{idx}/{total_runs}] {model_key} | dataset={dataset} | alpha={alpha}"
+        seed = ds_seeds[dataset]
+        label = f"[{idx}/{total_runs}] {model_key} | dataset={dataset} | alpha={alpha} | seed={seed}"
 
-        if args.skip_existing and expected_metadata_path(dataset, model_key, alpha).is_file():
+        if args.skip_existing and expected_metadata_path(
+            run_paths, variant, dataset, model_key, alpha, seed
+        ).is_file():
             print(f"\nSKIP {label} (metadata already exists)")
-            skipped.append((model_key, dataset, alpha))
+            skipped.append((model_key, dataset, alpha, seed))
             continue
 
         command = [
@@ -139,8 +250,20 @@ def main():
             config_file,
             "--device",
             selected_device,
+            "--run-id",
+            run_id,
+            "--variant",
+            variant,
+            "--seed",
+            str(seed),
             "--skip-global-plots",
         ]
+        if args.partitions_dir:
+            command.extend(["--partitions-dir", args.partitions_dir])
+        if args.num_rounds is not None:
+            command.extend(["--num-rounds", str(args.num_rounds)])
+        if args.overwrite:
+            command.append("--overwrite")
 
         print("\n" + "=" * 75)
         print(f"START {label}")
@@ -148,32 +271,77 @@ def main():
         print("=" * 75, flush=True)
 
         if args.dry_run:
-            completed.append((model_key, dataset, alpha, 0.0))
+            completed.append((model_key, dataset, alpha, seed, 0.0))
             continue
 
         run_start = time.perf_counter()
         try:
             subprocess.run(command, cwd=PROJECT_ROOT, check=True)
             elapsed = time.perf_counter() - run_start
-            completed.append((model_key, dataset, alpha, elapsed))
+            completed.append((model_key, dataset, alpha, seed, elapsed))
             print(f"DONE {label} in {elapsed:.2f}s", flush=True)
         except subprocess.CalledProcessError as exc:
             elapsed = time.perf_counter() - run_start
-            failed.append((model_key, dataset, alpha, exc.returncode))
+            failed.append((model_key, dataset, alpha, seed, exc.returncode))
             print(f"FAIL {label} (exit code {exc.returncode}) after {elapsed:.2f}s", flush=True)
             if not args.continue_on_error:
-                if completed:
-                    generate_all_comparisons(PROJECT_ROOT)
+                write_json(
+                    run_paths["logs_dir"] / "batch_manifest.json",
+                    {
+                        "stage": "batch_training",
+                        "status": "failed",
+                        "run_id": run_id,
+                        "variant": variant,
+                        "seeds": ds_seeds,
+                        "start_time_utc": start_time,
+                        "completed_time_utc": utc_now_iso(),
+                        "command": format_cli_command(),
+                        "git": get_git_commit(PROJECT_ROOT),
+                        "completed": completed,
+                        "skipped": skipped,
+                        "failed": failed,
+                    },
+                )
                 raise
 
-    if not args.dry_run and (completed or skipped):
-        print("\nUpdating global comparison tables and visualizations...", flush=True)
-        generate_all_comparisons(PROJECT_ROOT)
+    if not args.dry_run:
+        if (completed or skipped) and not failed:
+            print("\nUpdating final evaluation tables and visualizations...", flush=True)
+            generate_all_comparisons(
+                PROJECT_ROOT,
+                run_id=run_id,
+                variant=variant,
+                seed=args.seed,
+                overwrite=True,
+            )
+            update_latest_run(PROJECT_ROOT, run_id)
+
+        write_json(
+            run_paths["logs_dir"] / "batch_manifest.json",
+            {
+                "stage": "batch_training",
+                "status": "completed" if not failed else "partial_failure",
+                "run_id": run_id,
+                "variant": variant,
+                "seeds": ds_seeds,
+                "partitions_dir": args.partitions_dir,
+                "num_rounds_override": args.num_rounds,
+                "start_time_utc": start_time,
+                "completed_time_utc": utc_now_iso(),
+                "command": format_cli_command(),
+                "git": get_git_commit(PROJECT_ROOT),
+                "completed": completed,
+                "skipped": skipped,
+                "failed": failed,
+            },
+        )
 
     total_elapsed = time.perf_counter() - overall_start
     print("\n" + "=" * 75)
     print("SEQUENTIAL RUNNER SUMMARY")
     print("=" * 75)
+    print(f"RUN_ID    : {run_id}")
+    print(f"Variant   : {variant}")
     print(f"Completed : {len(completed)}")
     print(f"Skipped   : {len(skipped)}")
     print(f"Failed    : {len(failed)}")
@@ -181,8 +349,8 @@ def main():
 
     if failed:
         print("\nFailed runs:")
-        for model_key, dataset, alpha, code in failed:
-            print(f"  - {model_key} | dataset={dataset} | alpha={alpha} (code={code})")
+        for model_key, dataset, alpha, seed, code in failed:
+            print(f"  - {model_key} | dataset={dataset} | alpha={alpha} | seed={seed} (code={code})")
         sys.exit(1)
 
 

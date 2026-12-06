@@ -132,6 +132,33 @@ def make_loader(
     )
 
 
+def _resolve_dataset_root(dataset_name: str, partitions_dir: str | Path | None) -> Path:
+    if partitions_dir is not None:
+        base = Path(partitions_dir)
+        if not base.is_absolute():
+            base = Path(__file__).resolve().parents[2] / base
+        if (base / dataset_name).is_dir():
+            return base / dataset_name
+        if base.name == dataset_name and (base / "validation.npz").is_file():
+            return base
+        return base / dataset_name
+
+    root = Path("data/partitions") / dataset_name
+    if not root.exists():
+        root = Path(__file__).resolve().parents[2] / "data" / "partitions" / dataset_name
+    return root
+
+
+def _validate_feature_dim(X: np.ndarray, expected_dim: int | None, source_path: Path) -> int:
+    actual_dim = int(X.shape[1])
+    if expected_dim is not None and actual_dim != int(expected_dim):
+        raise ValueError(
+            f"Input dimension mismatch for {source_path}: "
+            f"config input_dim={int(expected_dim)}, but data has {actual_dim} features."
+        )
+    return actual_dim
+
+
 def load_federated_data(
     dataset_name,
     alpha,
@@ -139,23 +166,29 @@ def load_federated_data(
     batch_size=64,
     pin_memory=False,
     include_test=True,
+    partitions_dir=None,
+    expected_input_dim=None,
 ):
-
-    root = Path("data/partitions") / dataset_name
-    if not root.exists():
-        root = Path(__file__).resolve().parents[2] / "data" / "partitions" / dataset_name
-
-    client_dir = root / f"alpha_{alpha}"
-
-    clients = {}
-
-    for client_id in range(num_clients):
-
-        file_path = (
-            client_dir / f"client_{client_id}.npz"
+    root = _resolve_dataset_root(dataset_name, partitions_dir)
+    if not root.is_dir():
+        raise FileNotFoundError(
+            f"Partition dataset directory not found: {root}"
         )
 
+    client_dir = root / f"alpha_{alpha}"
+    if not client_dir.is_dir():
+        raise FileNotFoundError(
+            f"Client partition directory not found: {client_dir}"
+        )
+
+    clients = {}
+    detected_dim = expected_input_dim
+
+    for client_id in range(num_clients):
+        file_path = client_dir / f"client_{client_id}.npz"
         X, y = load_npz(file_path)
+        dim = _validate_feature_dim(X, detected_dim, file_path)
+        detected_dim = dim if detected_dim is None else detected_dim
 
         clients[client_id] = make_loader(
             X,
@@ -165,9 +198,9 @@ def load_federated_data(
             pin_memory=pin_memory
         )
 
-    X_val, y_val = load_npz(
-        root / "validation.npz"
-    )
+    val_path = root / "validation.npz"
+    X_val, y_val = load_npz(val_path)
+    _validate_feature_dim(X_val, detected_dim, val_path)
 
     validation_loader = make_loader(
         X_val,
@@ -179,9 +212,9 @@ def load_federated_data(
 
     test_loader = None
     if include_test:
-        X_test, y_test = load_npz(
-            root / "test.npz"
-        )
+        test_path = root / "test.npz"
+        X_test, y_test = load_npz(test_path)
+        _validate_feature_dim(X_test, detected_dim, test_path)
         test_loader = make_loader(
             X_test,
             y_test,
@@ -194,6 +227,8 @@ def load_federated_data(
         "clients": clients,
         "validation": validation_loader,
         "test": test_loader,
+        "feature_dim": int(detected_dim),
+        "partitions_dir": str(root),
         "client_samples": {
             client_id: len(loader.dataset)
             for client_id, loader in clients.items()

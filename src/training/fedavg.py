@@ -13,7 +13,7 @@ def run_fedavg(
     model,
     clients,
     validation_loader,
-    num_rounds=50,
+    num_rounds=10,
     learning_rate=0.001,
     local_epochs=3,
     optimizer_name="adam",

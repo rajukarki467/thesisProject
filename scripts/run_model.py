@@ -1,6 +1,7 @@
 """Sequential batch runner to train federated models inside a shared `runs/<RUN_ID>/`."""
 
 import argparse
+import os
 import subprocess
 import sys
 import time
@@ -20,7 +21,7 @@ from src.utils.run_context import (
     get_git_commit,
     get_run_paths,
     method_dir_name,
-    resolve_run_id,
+    sanitize_run_id,
     update_latest_run,
     utc_now_iso,
     validate_variant_and_dim,
@@ -82,7 +83,8 @@ def parse_args():
     parser.add_argument(
         "--run-id",
         default=None,
-        help="Shared RUN_ID for the whole batch (or set RUN_ID env var).",
+        help="Optional RUN_ID for runs/<RUN_ID>/ isolation (or set RUN_ID env var). "
+             "If omitted, saves directly under results/<variant>/<dataset>/<method>/alpha_<alpha>/.",
     )
     parser.add_argument(
         "--run-label",
@@ -172,24 +174,25 @@ def _resolve_batch_variant_and_seeds(
 
 
 def expected_metadata_path(
-    run_paths: dict[str, Path],
+    results_dir: Path,
     variant: str,
     dataset: str,
     model_key: str,
     alpha: float,
     seed: int,
+    use_seed_dir: bool = False,
 ) -> Path:
     model_name, algorithm = MODEL_OUTPUT_DIRS[model_key]
-    return (
-        run_paths["results_dir"]
+    exp_dir = (
+        results_dir
         / variant
         / dataset
         / method_dir_name(model_name, algorithm)
         / f"alpha_{alpha}"
-        / f"seed_{seed}"
-        / "logs"
-        / "experiment_metadata.json"
     )
+    if use_seed_dir:
+        exp_dir = exp_dir / f"seed_{seed}"
+    return exp_dir / "logs" / "experiment_metadata.json"
 
 
 def main():
@@ -199,12 +202,11 @@ def main():
     variant, ds_seeds = _resolve_batch_variant_and_seeds(
         args.datasets, args.models, args.variant, args.seed
     )
-    run_id = resolve_run_id(
-        cli_run_id=args.run_id,
-        run_label=args.run_label,
-        project_root=PROJECT_ROOT,
-    )
-    run_paths = get_run_paths(PROJECT_ROOT, run_id, create=not args.dry_run)
+    raw_run_id = args.run_id or os.environ.get("RUN_ID", "").strip() or None
+    run_id = sanitize_run_id(raw_run_id) if raw_run_id else None
+    run_paths = get_run_paths(PROJECT_ROOT, run_id, create=not args.dry_run) if run_id else None
+    results_dir = run_paths["results_dir"] if run_paths else (PROJECT_ROOT / "results")
+    logs_dir = run_paths["logs_dir"] if run_paths else (results_dir / "logs")
 
     runs = [
         (model_key, dataset, alpha)
@@ -222,7 +224,7 @@ def main():
     print("=" * 75)
     print(
         f"SEQUENTIAL FEDERATED TRAINING RUNNER ({total_runs} runs) | "
-        f"RUN_ID={run_id} | variant={variant} | device={selected_device}"
+        f"RUN_ID={run_id or 'results'} | variant={variant} | device={selected_device}"
     )
     print("=" * 75)
 
@@ -232,7 +234,7 @@ def main():
         label = f"[{idx}/{total_runs}] {model_key} | dataset={dataset} | alpha={alpha} | seed={seed}"
 
         if args.skip_existing and expected_metadata_path(
-            run_paths, variant, dataset, model_key, alpha, seed
+            results_dir, variant, dataset, model_key, alpha, seed, use_seed_dir=(run_id is not None)
         ).is_file():
             print(f"\nSKIP {label} (metadata already exists)")
             skipped.append((model_key, dataset, alpha, seed))
@@ -250,14 +252,14 @@ def main():
             config_file,
             "--device",
             selected_device,
-            "--run-id",
-            run_id,
             "--variant",
             variant,
             "--seed",
             str(seed),
             "--skip-global-plots",
         ]
+        if run_id is not None:
+            command.extend(["--run-id", run_id])
         if args.partitions_dir:
             command.extend(["--partitions-dir", args.partitions_dir])
         if args.num_rounds is not None:
@@ -286,11 +288,11 @@ def main():
             print(f"FAIL {label} (exit code {exc.returncode}) after {elapsed:.2f}s", flush=True)
             if not args.continue_on_error:
                 write_json(
-                    run_paths["logs_dir"] / "batch_manifest.json",
+                    logs_dir / "batch_manifest.json",
                     {
                         "stage": "batch_training",
                         "status": "failed",
-                        "run_id": run_id,
+                        "run_id": run_id or "results",
                         "variant": variant,
                         "seeds": ds_seeds,
                         "start_time_utc": start_time,
@@ -314,14 +316,15 @@ def main():
                 seed=args.seed,
                 overwrite=True,
             )
-            update_latest_run(PROJECT_ROOT, run_id)
+            if run_id is not None:
+                update_latest_run(PROJECT_ROOT, run_id)
 
         write_json(
-            run_paths["logs_dir"] / "batch_manifest.json",
+            logs_dir / "batch_manifest.json",
             {
                 "stage": "batch_training",
                 "status": "completed" if not failed else "partial_failure",
-                "run_id": run_id,
+                "run_id": run_id or "results",
                 "variant": variant,
                 "seeds": ds_seeds,
                 "partitions_dir": args.partitions_dir,
@@ -340,7 +343,7 @@ def main():
     print("\n" + "=" * 75)
     print("SEQUENTIAL RUNNER SUMMARY")
     print("=" * 75)
-    print(f"RUN_ID    : {run_id}")
+    print(f"RUN_ID    : {run_id or 'results'}")
     print(f"Variant   : {variant}")
     print(f"Completed : {len(completed)}")
     print(f"Skipped   : {len(skipped)}")

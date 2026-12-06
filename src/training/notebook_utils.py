@@ -1,13 +1,14 @@
 """Shared loading, summary, and plotting helpers for experiment notebooks (04-10)."""
 
 import json
+import os
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from src.utils.run_context import method_dir_name, resolve_eval_run_dir
+from src.utils.run_context import VARIANT_INPUT_DIMS, method_dir_name, resolve_eval_run_dir
 
 DATASETS = ("standard", "pantomkins")
 ALPHAS = (0.1, 0.5, 1.0)
@@ -21,19 +22,45 @@ def resolve_project_root(default="/home/raju/thesisProject") -> Path:
     return root
 
 
+def _resolve_alpha_exp_dir(alpha_dir: Path, resolved_seed: int | None) -> Path:
+    if (alpha_dir / "logs").is_dir() or (alpha_dir / "checkpoints").is_dir() or resolved_seed is None:
+        return alpha_dir
+    return alpha_dir / f"seed_{resolved_seed}"
+
+
 def resolve_notebook_run(
     project_root: Path,
     run_id: str | None = None,
     variant: str | None = None,
     seed: int | None = None,
 ) -> tuple[str, dict[str, Path], str, int | None]:
-    """Resolve one `runs/<RUN_ID>/` folder and unambiguous `(variant, seed)` for notebooks."""
-    rid, run_paths = resolve_eval_run_dir(project_root, run_id=run_id)
+    """Resolve `results/` (or one `runs/<RUN_ID>/`) and unambiguous `(variant, seed)` for notebooks."""
+    explicit_run_id = run_id or os.environ.get("RUN_ID", "").strip() or None
+    if explicit_run_id is not None:
+        rid, run_paths = resolve_eval_run_dir(project_root, run_id=explicit_run_id)
+    else:
+        direct_results = Path(project_root) / "results"
+        has_direct = direct_results.is_dir() and any(
+            (direct_results / v).is_dir() for v in VARIANT_INPUT_DIMS
+        )
+        if has_direct:
+            rid = "results"
+            run_paths = {
+                "results_dir": direct_results,
+                "plots_dir": direct_results,
+                "partitions_dir": Path(project_root) / "data" / "partitions_variants",
+            }
+        else:
+            rid, run_paths = resolve_eval_run_dir(project_root, run_id=None)
+
     results_dir = run_paths["results_dir"]
     if not results_dir.is_dir():
-        raise FileNotFoundError(f"No results directory in run {rid}: {results_dir}")
+        raise FileNotFoundError(f"No results directory in {rid}: {results_dir}")
 
-    variants = sorted(p.name for p in results_dir.iterdir() if p.is_dir())
+    variants = sorted(
+        p.name for p in results_dir.iterdir()
+        if p.is_dir() and p.name in VARIANT_INPUT_DIMS
+    )
     if not variants:
         raise FileNotFoundError(f"No variant directories under {results_dir}")
     if variant is None:
@@ -47,13 +74,22 @@ def resolve_notebook_run(
         selected_variant = variant
 
     var_dir = results_dir / selected_variant
-    seeds = sorted(
-        {
-            int(p.name.split("_", 1)[1])
-            for p in var_dir.glob("*/*/alpha_*/seed_*")
-            if p.is_dir() and p.name.startswith("seed_")
-        }
-    )
+    seeds_set: set[int] = set()
+    for p in var_dir.glob("*/*/alpha_*/seed_*"):
+        if p.is_dir() and p.name.startswith("seed_"):
+            try:
+                seeds_set.add(int(p.name.split("_", 1)[1]))
+            except ValueError:
+                pass
+    for meta_p in var_dir.glob("*/*/alpha_*/logs/experiment_metadata.json"):
+        if meta_p.is_file() and meta_p.stat().st_size > 0:
+            try:
+                s_val = json.loads(meta_p.read_text(encoding="utf-8")).get("seed")
+                if s_val is not None:
+                    seeds_set.add(int(s_val))
+            except Exception:
+                pass
+    seeds = sorted(seeds_set)
     if seed is None and len(seeds) > 1:
         raise ValueError(
             f"Multiple seeds found under {var_dir}: {seeds}. "
@@ -76,16 +112,14 @@ def experiment_dir(
     _, run_paths, resolved_variant, resolved_seed = resolve_notebook_run(
         project_root, run_id=run_id, variant=variant, seed=seed
     )
-    if resolved_seed is None:
-        raise FileNotFoundError(f"No seed_* directory found under {run_paths['results_dir'] / resolved_variant}")
-    return (
+    alpha_dir = (
         run_paths["results_dir"]
         / resolved_variant
         / dataset
         / method_dir_name(model_name, algorithm)
         / f"alpha_{alpha}"
-        / f"seed_{resolved_seed}"
     )
+    return _resolve_alpha_exp_dir(alpha_dir, resolved_seed)
 
 
 def find_column(df: pd.DataFrame, candidates: list[str]) -> str | None:
@@ -103,12 +137,10 @@ def load_model_experiments(
     variant: str | None = None,
     seed: int | None = None,
 ) -> tuple[dict, pd.DataFrame]:
-    """Load all dataset/alpha artifacts for a (model, algorithm) pair within one chosen RUN_ID."""
+    """Load all dataset/alpha artifacts for a (model, algorithm) pair within `results/` or one RUN_ID."""
     rid, run_paths, resolved_variant, resolved_seed = resolve_notebook_run(
         project_root, run_id=run_id, variant=variant, seed=seed
     )
-    if resolved_seed is None:
-        raise FileNotFoundError(f"No seed_* experiments found in RUN_ID={rid} ({resolved_variant})")
     print(f"RUN_ID={rid} | variant={resolved_variant} | seed={resolved_seed}")
 
     results = {}
@@ -123,14 +155,14 @@ def load_model_experiments(
 
     for ds in DATASETS:
         for alpha in ALPHAS:
-            exp_dir = (
+            alpha_dir = (
                 run_paths["results_dir"]
                 / resolved_variant
                 / ds
                 / method_dir_name(model_name, algorithm)
                 / f"alpha_{alpha}"
-                / f"seed_{resolved_seed}"
             )
+            exp_dir = _resolve_alpha_exp_dir(alpha_dir, resolved_seed)
             ok = all((exp_dir / rel).is_file() for rel in required)
             print(f"{'DONE   ' if ok else 'MISSING'}  {ds:10s} | alpha={alpha} | {exp_dir}")
 

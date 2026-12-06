@@ -2,6 +2,7 @@
 """Main federated training runner supporting FedAvg and FedProx."""
 
 import argparse
+import os
 import random
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,7 +24,7 @@ from src.utils.run_context import (
     get_git_commit,
     get_run_paths,
     method_dir_name,
-    resolve_run_id,
+    sanitize_run_id,
     update_latest_run,
     utc_now_iso,
     validate_variant_and_dim,
@@ -221,7 +222,8 @@ def main():
     parser.add_argument(
         "--run-id",
         default=None,
-        help="Shared RUN_ID for runs/<RUN_ID>/ isolation (or set RUN_ID env var)."
+        help="Optional RUN_ID for runs/<RUN_ID>/ isolation (or set RUN_ID env var). "
+             "If omitted, saves directly under results/<variant>/<dataset>/<method>/alpha_<alpha>/."
     )
 
     parser.add_argument(
@@ -258,12 +260,9 @@ def main():
     device = resolve_device(args.device)
 
     project_root = Path(__file__).resolve().parents[2]
-    run_id = resolve_run_id(
-        cli_run_id=args.run_id,
-        run_label=args.run_label,
-        project_root=project_root,
-    )
-    run_paths = get_run_paths(project_root, run_id, create=True)
+    raw_run_id = args.run_id or os.environ.get("RUN_ID", "").strip() or None
+    run_id = sanitize_run_id(raw_run_id) if raw_run_id else None
+    run_paths = get_run_paths(project_root, run_id, create=True) if run_id else None
 
     base_config_path = (
         project_root
@@ -313,7 +312,7 @@ def main():
     set_seed(seed)
 
     num_clients = exp["num_clients"]
-    num_rounds = int(args.num_rounds if args.num_rounds is not None else exp.get("num_rounds", 50))
+    num_rounds = int(args.num_rounds if args.num_rounds is not None else exp.get("num_rounds", 10))
 
     algorithm = str(
         fed.get("algorithm", "fedavg")
@@ -353,7 +352,7 @@ def main():
     print("\nExperiment Configuration")
     print("-" * 75)
 
-    print(f"RUN_ID               : {run_id}")
+    print(f"RUN_ID               : {run_id or 'results'}")
     print(f"Feature Variant      : {variant} (input_dim={input_dim})")
     print(f"Dataset              : {dataset}")
     print(f"Model                : {model_cfg['name']}")
@@ -405,21 +404,34 @@ def main():
     model_name = model_cfg["name"].upper()
     method_name = method_dir_name(model_name, algorithm)
 
-    output_dir = (
-        Path(args.output_dir)
-        if args.output_dir
-        else run_paths["results_dir"]
-        / variant
-        / dataset
-        / method_name
-        / f"alpha_{alpha}"
-        / f"seed_{seed}"
-    )
+    if args.output_dir:
+        output_dir = Path(args.output_dir)
+        exp_label = f"Experiment {output_dir}"
+    elif run_paths is not None:
+        output_dir = (
+            run_paths["results_dir"]
+            / variant
+            / dataset
+            / method_name
+            / f"alpha_{alpha}"
+            / f"seed_{seed}"
+        )
+        exp_label = f"Experiment {variant}/{dataset}/{method_name}/alpha_{alpha}/seed_{seed}"
+    else:
+        output_dir = (
+            project_root
+            / "results"
+            / variant
+            / dataset
+            / method_name
+            / f"alpha_{alpha}"
+        )
+        exp_label = f"Experiment {variant}/{dataset}/{method_name}/alpha_{alpha}"
 
     check_overwrite_guard(
         target_dir=output_dir,
         overwrite=args.overwrite,
-        label=f"Experiment {variant}/{dataset}/{method_name}/alpha_{alpha}/seed_{seed}",
+        label=exp_label,
     )
     if args.overwrite and output_dir.exists():
         clean_experiment_stale_files(output_dir)
@@ -428,18 +440,28 @@ def main():
         partitions_root = Path(args.partitions_dir)
         if not partitions_root.is_absolute():
             partitions_root = project_root / partitions_root
-    else:
+    elif run_paths is not None:
         partitions_root = run_paths["partitions_dir"] / variant
         if not (partitions_root / dataset).is_dir():
             alt_root = run_paths["partitions_dir"]
+            default_var_root = project_root / "data" / "partitions_variants" / variant
             if (alt_root / dataset).is_dir():
                 partitions_root = alt_root
+            elif (default_var_root / dataset).is_dir():
+                partitions_root = default_var_root
             else:
                 raise FileNotFoundError(
                     f"Partitions not found in run folder: {partitions_root / dataset}. "
                     f"Run partitioning with --run-id {run_id} --variant {variant}, "
                     f"or pass --partitions-dir data/partitions_variants/{variant}."
                 )
+    else:
+        partitions_root = project_root / "data" / "partitions_variants" / variant
+        if not (partitions_root / dataset).is_dir():
+            raise FileNotFoundError(
+                f"Partitions not found at {partitions_root / dataset}. "
+                f"Generate partitions first or pass --partitions-dir."
+            )
 
     print("\nLoading Federated Dataset...", flush=True)
     print(f"Partitions Source    : {partitions_root}")
@@ -494,7 +516,7 @@ def main():
     resolved_config.setdefault("experiment", {})
     resolved_config["experiment"] = {
         **resolved_config["experiment"],
-        "run_id": run_id,
+        "run_id": run_id or "results",
         "feature_variant": variant,
         "seed": seed,
         "num_rounds": num_rounds,
@@ -504,7 +526,7 @@ def main():
     write_yaml(output_dir / "logs" / "resolved_config.yaml", resolved_config)
 
     run_metadata = {
-        "run_id": run_id,
+        "run_id": run_id or "results",
         "feature_variant": variant,
         "dataset": dataset,
         "model_name": model_name,
@@ -581,7 +603,7 @@ def main():
     print("\nExperiment Summary")
     print("-" * 75)
 
-    print(f"RUN_ID               : {run_id}")
+    print(f"RUN_ID               : {run_id or 'results'}")
     print(f"Feature Variant      : {variant} (input_dim={input_dim})")
     print(f"Dataset              : {dataset}")
     print(f"Model                : {model_name}")
@@ -644,11 +666,16 @@ def main():
         from src.training.visualizer import generate_all_comparisons
         generate_all_comparisons(project_root, run_id=run_id)
 
+    manifest_path = (
+        run_paths["logs_dir"] / f"train_{variant}_{dataset}_{method_name}_a{alpha}_s{seed}.json"
+        if run_paths is not None
+        else output_dir / "logs" / "run_manifest.json"
+    )
     write_json(
-        run_paths["logs_dir"] / f"train_{variant}_{dataset}_{method_name}_a{alpha}_s{seed}.json",
+        manifest_path,
         {
             "stage": "training",
-            "run_id": run_id,
+            "run_id": run_id or "results",
             "feature_variant": variant,
             "dataset": dataset,
             "method": method_name,
@@ -662,7 +689,8 @@ def main():
             "output_dir": str(output_dir),
         },
     )
-    update_latest_run(project_root, run_id)
+    if run_id is not None:
+        update_latest_run(project_root, run_id)
 
     print("=" * 75)
 

@@ -1,6 +1,7 @@
 """Automatic per-experiment and cross-experiment visualization generators."""
 
 import json
+import os
 from pathlib import Path
 
 import matplotlib
@@ -15,6 +16,7 @@ from sklearn.metrics import confusion_matrix, f1_score
 from src.models.common.device import resolve_device
 from src.models.common.model_factory import create_model
 from src.utils.run_context import (
+    VARIANT_INPUT_DIMS,
     check_overwrite_guard,
     method_dir_name,
     resolve_eval_run_dir,
@@ -352,16 +354,31 @@ def _load_state_dict(path: Path, device="cpu"):
         return torch.load(path, map_location=device)
 
 
+def _read_experiment_seed(exp_dir: Path) -> int | None:
+    meta_path = exp_dir / "logs" / "experiment_metadata.json"
+    if meta_path.is_file() and meta_path.stat().st_size > 0:
+        try:
+            seed_val = json.loads(meta_path.read_text(encoding="utf-8")).get("seed")
+            if seed_val is not None:
+                return int(seed_val)
+        except Exception:
+            pass
+    return None
+
+
 def _discover_experiments(
     results_dir: Path,
     variant: str | None = None,
     seed: int | None = None,
 ) -> tuple[str | None, int | None, list[dict]]:
-    """Discover experiments inside a single `runs/<RUN_ID>/results/` directory without mixing runs."""
+    """Discover experiments inside a results root (`results/` or `runs/<RUN_ID>/results/`)."""
     if not results_dir.is_dir():
         return variant, seed, []
 
-    found_variants = sorted(p.name for p in results_dir.iterdir() if p.is_dir())
+    found_variants = sorted(
+        p.name for p in results_dir.iterdir()
+        if p.is_dir() and p.name in VARIANT_INPUT_DIMS
+    )
     if not found_variants:
         return variant, seed, []
 
@@ -391,6 +408,27 @@ def _discover_experiments(
                     alpha_dir = var_dir / ds / method / f"alpha_{alpha}"
                     if not alpha_dir.is_dir():
                         continue
+                    is_direct = (alpha_dir / "logs").is_dir() or (alpha_dir / "checkpoints").is_dir()
+                    if is_direct:
+                        s_val = _read_experiment_seed(alpha_dir)
+                        if seed is not None and s_val != seed:
+                            continue
+                        if s_val is not None:
+                            found_seeds.add(s_val)
+                        exps.append(
+                            {
+                                "variant": selected_variant,
+                                "dataset": ds,
+                                "model": model,
+                                "algo": algo,
+                                "method": method,
+                                "alpha": alpha,
+                                "seed": s_val,
+                                "path": alpha_dir,
+                            }
+                        )
+                        continue
+
                     if seed is not None:
                         cand = alpha_dir / f"seed_{seed}"
                         seed_dirs = [cand] if cand.is_dir() else []
@@ -427,6 +465,42 @@ def _discover_experiments(
     return selected_variant, selected_seed, exps
 
 
+def _resolve_comparison_dirs(
+    root: Path,
+    run_id: str | None = None,
+) -> tuple[str, Path, Path, Path]:
+    """Resolve `(label, results_dir, out_dir, default_partitions_dir)` for final evaluation."""
+    explicit_run_id = run_id or os.environ.get("RUN_ID", "").strip() or None
+    if explicit_run_id is not None:
+        resolved_run_id, run_paths = resolve_eval_run_dir(root, run_id=explicit_run_id)
+        return (
+            resolved_run_id,
+            run_paths["results_dir"],
+            run_paths["plots_dir"] / "final_evaluation",
+            run_paths["partitions_dir"],
+        )
+
+    direct_results = root / "results"
+    has_direct = direct_results.is_dir() and any(
+        (direct_results / v).is_dir() for v in VARIANT_INPUT_DIMS
+    )
+    if has_direct or not (root / "runs" / "latest.txt").is_file():
+        return (
+            "results",
+            direct_results,
+            direct_results / "final_evaluation",
+            root / "data" / "partitions_variants",
+        )
+
+    resolved_run_id, run_paths = resolve_eval_run_dir(root, run_id=None)
+    return (
+        resolved_run_id,
+        run_paths["results_dir"],
+        run_paths["plots_dir"] / "final_evaluation",
+        run_paths["partitions_dir"],
+    )
+
+
 def generate_all_comparisons(
     project_root: str | Path | None = None,
     run_id: str | None = None,
@@ -434,11 +508,11 @@ def generate_all_comparisons(
     seed: int | None = None,
     overwrite: bool = True,
 ) -> dict:
-    """Scan a single `runs/<RUN_ID>/results/` and write tables/plots inside that run."""
+    """Scan `results/` (or `runs/<RUN_ID>/results/`) and write tables/plots to `final_evaluation`."""
     root = Path(project_root) if project_root else Path(__file__).resolve().parents[2]
-    resolved_run_id, run_paths = resolve_eval_run_dir(root, run_id=run_id)
-    results_dir = run_paths["results_dir"]
-    out_dir = run_paths["plots_dir"] / "final_evaluation"
+    resolved_run_id, results_dir, out_dir, default_partitions_dir = _resolve_comparison_dirs(
+        root, run_id=run_id
+    )
     plots_dir = out_dir / "plots"
     tables_dir = out_dir / "tables"
     check_overwrite_guard(
@@ -566,7 +640,7 @@ def generate_all_comparisons(
                     val_path = (
                         Path(part_dir) / "validation.npz"
                         if part_dir
-                        else run_paths["partitions_dir"] / exp["variant"] / ds / "validation.npz"
+                        else default_partitions_dir / exp["variant"] / ds / "validation.npz"
                     )
                     val_npz = np.load(val_path)
                     val_cache[ds] = (

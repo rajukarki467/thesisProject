@@ -3,7 +3,7 @@ experiment:
   dataset: pantomkins
   seed: 42
   num_clients: 8
-  num_rounds: 50
+  num_rounds: 10
   local_epochs: 3
   batch_size: 32
 

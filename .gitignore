@@ -1,15 +1,16 @@
 # ============================================================
-# Resource-Adaptive Federated KAN
+# Federated ECG Arrhythmia Classification (MIT-BIH)
 # ============================================================
 
-# ============================================================
-# PYTHON
-# ============================================================
-
+# Python
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
+build/
+dist/
+*.egg-info/
+.eggs/
 
 # Virtual environments
 .venv/
@@ -18,66 +19,40 @@ env/
 ENV/
 .conda/
 
-# Python packaging
-build/
-dist/
-*.egg-info/
-.eggs/
-pip-wheel-metadata/
-share/python-wheels/
-
-# ============================================================
-# JUPYTER NOTEBOOKS
-# ============================================================
-
+# Jupyter
 .ipynb_checkpoints/
 *.nbconvert.ipynb
 
-# ============================================================
-# ENVIRONMENT / SECRETS
-# ============================================================
-
+# Environment / local overrides
 .env
 .env.*
 !.env.example
-
 config.local.yaml
 config.local.yml
 config.local.json
 
-# ============================================================
-# MIT-BIH / ECG DATASET
-# ============================================================
-
-# Raw ECG dataset should NOT be committed to GitHub
+# Raw & generated ECG datasets (never commit large data)
 data/mitbih/*
 !data/mitbih/.gitkeep
-
-# Processed & exploratory ECG data
-data/processed/*
-!data/processed/.gitkeep
-
-data/pantomkinsprocessed/*
-!data/pantomkinsprocessed/.gitkeep
-
 data/processes/*
 !data/processes/.gitkeep
-
-# Client partitions
+data/processed/*
+!data/processed/.gitkeep
+data/pantomkinsprocessed/*
+!data/pantomkinsprocessed/.gitkeep
+data/processed_variants/*
+!data/processed_variants/.gitkeep
 data/partitions/*
 !data/partitions/.gitkeep
+data/partitions_variants/*
+!data/partitions_variants/.gitkeep
 
-# ECG / WFDB waveform & annotation files
+# Waveform & binary data formats
 *.dat
 *.hea
 *.atr
 *.xws
 *.mat
-
-# ============================================================
-# MACHINE LEARNING DATA / ARTIFACTS
-# ============================================================
-
 *.npy
 *.npz
 *.pkl
@@ -87,143 +62,55 @@ data/partitions/*
 *.hdf5
 *.parquet
 
-# ============================================================
-# MODEL CHECKPOINTS
-# ============================================================
-
+# Model checkpoints
 *.pt
 *.pth
 *.ckpt
 *.onnx
 *.safetensors
-
 checkpoints/
-/models/
-/saved_models/
-/model_checkpoints/
-!src/models/
 
-# ============================================================
-# LOGS & EXPERIMENT MONITORING
-# ============================================================
-
-*.log
-logs/
-results/**/communication/
-
+# Experiment outputs, runs, archives & logs
+results/
 runs/
+old_results/
+_archive/
+backups/
+logs/
+*.log
 tensorboard/
 events.out.tfevents.*
 wandb/
 .wandb/
 
-# ============================================================
-# CACHE / TESTING
-# ============================================================
-
+# Cache / testing
 .cache/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 .tox/
 .nox/
-
 .coverage
 .coverage.*
 htmlcov/
 
-# ============================================================
-# IDEs / EDITORS
-# ============================================================
-
+# IDEs / OS
 .vscode/
 .idea/
 *.iml
 .history/
-
-# ============================================================
-# OPERATING SYSTEM
-# ============================================================
-
 Thumbs.db
 Desktop.ini
 .DS_Store
-.AppleDouble
-.LSOverride
 *~
-.directory
 
-# ============================================================
-# CUDA / COMPILATION
-# ============================================================
-
-*.cu.o
-*.cubin
-*.ptx
-*.nvcc
-
-# ============================================================
-# DOCUMENTATION / LATEX
-# ============================================================
-
-docs/_build/
-_site/
-_build/
-
-*.aux
-*.out
-*.toc
-*.lof
-*.lot
-*.fls
-*.fdb_latexmk
-*.synctex.gz
-*.bbl
-*.blg
-*.nav
-*.snm
-*.vrb
-
-# ============================================================
-# LARGE ARCHIVES & LOCAL DATABASES
-# ============================================================
-
-*.zip
-*.tar
-*.tar.gz
-*.tgz
-*.7z
-*.rar
-
-*.db
-*.sqlite
-*.sqlite3
-
-# ============================================================
-# PROFILING / TEMPORARY FILES
-# ============================================================
-
-*.prof
-*.profraw
+# Temporary files
 *.tmp
 *.temp
 *.swp
 *.swo
 *.bak
-
-# ============================================================
-# PROJECT-SPECIFIC LOCAL FILES
-# ============================================================
-
 local/
 scratch/
 tmp/
 temp/
-
-!data/
-!data/mitbih/
-!data/processed/
-!data/pantomkinsprocessed/
-!data/processes/
-!data/partitions/
-!results/

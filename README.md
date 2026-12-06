@@ -2,28 +2,34 @@
 
 This project compares federated learning methods for five-class ECG arrhythmia
 classification using the MIT-BIH Arrhythmia Database. It includes standard
-heartbeat preprocessing and a Pan-Tompkins R-peak detection pipeline, with
-patient-level train/validation/test splits and Dirichlet-partitioned clients.
+heartbeat preprocessing (annotation R-peaks) and a Pan-Tompkins R-peak detection
+pipeline, with patient-level train/validation/test splits and patient-grouped
+Dirichlet client partitioning.
 
 The experiments cover FMLP with FedAvg, EfficientKAN with FedAvg/FedProx, and
-FastKAN with FedAvg/FedProx. The current configurations use 8 clients, 10
-communication rounds, and AAMI labels `N`, `S`, `V`, `F`, and `Q`. Running all
-five model/algorithm pairs on both datasets and all three alpha values creates
-30 experiments.
+FastKAN with FedAvg/FedProx. Current configurations use 8 clients, up to 50
+communication rounds (with early stopping), `input_dim: 130` (`C_130`: 128
+morphology samples + 2 RR features), and AAMI labels `N`, `S`, `V`, `F`, and `Q`.
+Running all five model/algorithm pairs across both datasets (`standard`,
+`pantomkins`) and three Dirichlet alpha values (`0.1`, `0.5`, `1.0`) produces 30
+experiments.
 
 ## Project layout
 
 ```text
+_archive/      Archived unused models, legacy scripts, and old backups
 configs/       Preprocessing, partitioning, dataset, and model YAML settings
 data/          Raw and generated MIT-BIH data (not tracked by Git)
-notebooks/     Exploration, preprocessing, partition analysis, training, evaluation
-results/       Experiment logs, tables, plots, and comparisons
-scripts/       Batch training and comparison utilities
+docs/          Audit reports, cleanup plan, overwrite check, and changelog
+notebooks/     Exploration, preprocessing, partition validation, and analysis
+old_results/   Timestamped preserved outputs from earlier runs
+runs/          Isolated per-batch run workspaces (configured in Phase 4)
+scripts/       Batch training (`run_model.py`) and comparison (`compare_experiments.py`)
 src/
-  models/      FMLP, EfficientKAN, and FastKAN implementations
-  partitioning/Patient split and Dirichlet client partition pipeline
-  preprocessing/ECG filtering, segmentation, and R-peak detection
-  training/   Federated training, aggregation, evaluation, and visualization
+  models/      FMLP, EfficientKAN, FastKAN, factory, and device utilities
+  partitioning/ Patient split, Dirichlet client partition, and validation pipeline
+  preprocessing/ ECG filtering, segmentation, RR features, and Pan-Tompkins
+  training/    Federated server, FedAvg/FedProx, local trainer, profiler, plots
 download_dataset.py
 requirements.txt
 run.sh         Convenience command-line entry point (Linux/macOS)
@@ -31,14 +37,14 @@ run.sh         Convenience command-line entry point (Linux/macOS)
 
 ## Requirements
 
-- Python 3.10 or newer
+- Python 3.10 or newer (developed on Python 3.12)
 - Git
-- Dependencies listed in `requirements.txt` (including PyTorch, WFDB, NumPy,
-  SciPy, scikit-learn, PyYAML, Jupyter, and plotting packages)
+- Dependencies listed in `requirements.txt` (verified against `.venv`, including
+  PyTorch, WFDB, NumPy, SciPy, scikit-learn, PyYAML, Jupyter, matplotlib,
+  seaborn, psutil, and nvidia-ml-py)
 
-The requirements file pins PyTorch and related packages. For GPU training,
-confirm that the installed PyTorch build supports your CUDA driver; use CPU
-training if CUDA is unavailable.
+For GPU training, confirm that the installed PyTorch build supports your CUDA
+driver; pass `--device cpu` if CUDA is unavailable.
 
 ## Step-by-step setup
 
@@ -51,9 +57,6 @@ cd thesisProject
 
 ### 2. Create the virtual environment and install dependencies
 
-On Linux or macOS, the included launcher creates `.venv` and installs the
-requirements:
-
 ```bash
 ./run.sh setup
 ```
@@ -62,70 +65,55 @@ To do this manually (including on Windows PowerShell):
 
 ```bash
 python -m venv .venv
-# Linux/macOS:
 source .venv/bin/activate
-# Windows PowerShell:
-# .venv\Scripts\Activate.ps1
+# Windows PowerShell: .venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
-The launcher automatically uses `.venv/bin/python` when it exists. You can
-choose another interpreter by setting `PYTHON`, for example:
+`./run.sh` automatically uses `.venv/bin/python` when present; override it with
+`PYTHON=python3 ./run.sh <command>`.
 
-```bash
-PYTHON=python3 ./run.sh partition
-```
-
-### 3. Get the raw MIT-BIH records
-
-Raw records and generated datasets are ignored by Git. If they are not already
-available locally, download the raw records from PhysioNet:
+### 3. Download raw MIT-BIH records
 
 ```bash
 ./run.sh download
 # Equivalent: python download_dataset.py
 ```
 
-The files are saved in `data/mitbih/`.
+Raw WFDB records (`.dat`, `.hea`, `.atr`) are saved to `data/mitbih/`.
 
-### 4. Generate the preprocessed datasets
+### 4. Generate preprocessed datasets
 
-The training pipeline needs both preprocessed NPZ files. From the project root,
-start Jupyter:
+1. **Feature variants (`A_32`, `B_34`, `C_130`) on the 44 non-paced records:**
+   ```bash
+   .venv/bin/python -m src.preprocessing.run_preprocessing
+   ```
+   Generates `data/processed_variants/{standard,pantomkins}/{A_32,B_34,C_130}.npz`
+   and `data/pantomkinsprocessed/metadata/detection_{report.csv,summary.json}`.
+2. **Analysis notebooks (optional visual exploration):**
+   ```bash
+   ./run.sh notebook
+   ```
+   Run `notebooks/01_dataset_exploration.ipynb`,
+   `notebooks/02_preprocessing_analysis.ipynb`, and
+   `notebooks/02_preprocessing_analysis1.ipynb`.
 
-```bash
-./run.sh notebook
-```
-
-In the Jupyter interface, run all cells in both notebooks:
-
-1. `notebooks/02_preprocessing_analysis.ipynb` generates
-   `data/processed/mitbih_preprocessed.npz`.
-2. `notebooks/02_preprocessing_analysis1.ipynb` generates
-   `data/pantomkinsprocessed/mitbih_preprocessed.npz`.
-
-Both files contain 32-feature heartbeat arrays, AAMI labels, and record IDs.
-This preprocessing step is needed when those files are absent; it can take
-time because it processes the MIT-BIH records.
-
-### 5. Generate train, validation, test, and client partitions
-
-After both NPZ files exist, run:
+### 5. Generate patient splits and client partitions
 
 ```bash
 ./run.sh partition
-# Equivalent: python -m src.partitioning.run_partitioning
+# Or for a specific feature variant (e.g., A_32, B_34, C_130):
+python -m src.partitioning.run_partitioning --variant C_130
 ```
 
-The settings in `configs/partitioning.yaml` produce a patient-level
-33/7/8-record train/validation/test split, 8 clients, and alpha values `0.1`,
-`0.5`, and `1.0`. Output is written below `data/partitions/`.
+Settings in `configs/partitioning.yaml` create a patient-level 29/7/8-record
+train/validation/test split (44 non-paced records; paired records `201` and
+`202` kept together), 8 clients, and alpha values `0.1`, `0.5`, and `1.0`.
 
-### 6. Run one training experiment
+### 6. Run training experiments
 
-For example, train EfficientKAN with FedAvg on the standard dataset at alpha
-`0.5`:
+Single experiment:
 
 ```bash
 ./run.sh train \
@@ -135,96 +123,31 @@ For example, train EfficientKAN with FedAvg on the standard dataset at alpha
   --device cpu
 ```
 
-To use CUDA, pass `--device cuda` and ensure your PyTorch installation can see
-the GPU. Supported datasets are `standard` and `pantomkins`; supported alphas
-are `0.1`, `0.5`, and `1.0`. Select a model YAML from
-`configs/training/<dataset>/`. For example:
-
-```bash
-./run.sh train \
-  --dataset pantomkins \
-  --alpha 0.1 \
-  --model-config efficientkan_fedprox.yaml \
-  --device cuda
-```
-
-FedAvg configurations use `proximal_mu: 0.0`; FedProx configurations require a
-positive `proximal_mu`.
-
-### 7. Run a batch of experiments
-
-Plan all 30 runs without starting training:
+Batch execution (`scripts/run_model.py`):
 
 ```bash
 ./run.sh batch --dry-run
-```
-
-Run all experiments (this may take a long time):
-
-```bash
 ./run.sh batch --device cpu
 ```
 
-The batch runner also accepts `--models`, `--datasets`, `--alphas`,
-`--skip-existing`, and `--continue-on-error`. For example:
+Note: `configs/training/{standard,pantomkins}/*.yaml` currently configure
+`input_dim: 130` (`C_130`). Ensure the active partition dimension matches the
+configured `input_dim` before training.
 
-```bash
-./run.sh batch \
-  --models fmlp efficientkan_fedavg \
-  --datasets standard \
-  --alphas 0.5 \
-  --device cpu
-```
+### 7. Review results and notebooks
 
-### 8. Review results
-
-Training logs, checkpoints, and per-experiment metrics are written below
-`results/<dataset>/<MODEL>/<ALGORITHM>/alpha_<alpha>/`. The batch runner
-refreshes the global comparison outputs when it finishes. You can also refresh
-comparisons directly:
-
-```bash
-python scripts/compare_experiments.py
-```
-
-## Launcher commands
-
-```text
-./run.sh setup      Create .venv and install requirements
-./run.sh download   Download raw MIT-BIH WFDB records
-./run.sh notebook   Start Jupyter Notebook
-./run.sh partition  Generate client and evaluation partitions
-./run.sh train      Run one experiment (forwards training arguments)
-./run.sh batch      Run selected/all experiments (forwards batch arguments)
-./run.sh help       Show launcher usage
-```
-
-The shell launcher is for Linux/macOS. On Windows, activate `.venv` and use the
-equivalent Python commands shown above.
-
-## Configuration and notebooks
-
-- `configs/preprocessing.yaml`: preprocessing options
-- `configs/partitioning.yaml`: data paths, patient split, client count, alpha
-  values, and partition outputs
-- `configs/training/standard.yaml` and `configs/training/pantomkins.yaml`:
-  dataset-level training defaults
-- `configs/training/standard/*.yaml` and
-  `configs/training/pantomkins/*.yaml`: model and algorithm settings
-
-Additional analysis and evaluation notebooks are in `notebooks/`, including
-`03_partition_validation_analysis.ipynb` and `10_final_evaluation_all_models.ipynb`.
-
-## Troubleshooting
-
-- **Missing raw records:** run `./run.sh download`.
-- **Missing preprocessed NPZ files:** run all cells in the two preprocessing
-  notebooks in step 4.
-- **Missing partition files:** generate both preprocessed datasets, then run
-  `./run.sh partition`.
-- **CUDA requested but unavailable:** use `--device cpu` or install a compatible
-  PyTorch/CUDA build.
-- **Unknown model configuration:** choose a YAML file in the directory for the
-  selected dataset.
-- **FedProx configuration error:** ensure the selected FedProx YAML sets
-  `proximal_mu` above zero.
+- Per-model analysis notebooks:
+  - `notebooks/03_partition_validation_analysis.ipynb`
+  - `notebooks/04_fmlp_training.ipynb`
+  - `notebooks/05_efficientkan_fedavg.ipynb`
+  - `notebooks/06_efficientkan_fedprox.ipynb`
+  - `notebooks/07_fastkan_fedavg.ipynb`
+  - `notebooks/08_fastkan_fedprox.ipynb`
+  - `notebooks/09_efficientkan_fedprox_resultcomparision.ipynb`
+  - `notebooks/10_final_evaluation_all_models.ipynb`
+- Refresh cross-experiment comparison tables and plots:
+  ```bash
+  python scripts/compare_experiments.py
+  ```
+- Audit and organization documentation: see `docs/CLEANUP_PLAN.md`,
+  `docs/OVERWRITE_CHECK.md`, and `docs/CHANGELOG.md`.

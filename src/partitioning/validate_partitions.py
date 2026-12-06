@@ -1,4 +1,4 @@
-"""Integrity and leakage validation helpers for generated client partitions."""
+
 from __future__ import annotations
 
 from pathlib import Path

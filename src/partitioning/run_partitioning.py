@@ -1,8 +1,3 @@
-"""Run the configuration-driven MIT-BIH partitioning pipeline inside `runs/<RUN_ID>/`.
-
-Run from the project root:
-    python -m src.partitioning.run_partitioning --variant C_130 --input-dir data/processed_variants
-"""
 from __future__ import annotations
 
 import argparse

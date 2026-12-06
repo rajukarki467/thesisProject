@@ -83,6 +83,12 @@ events.out.tfevents.*
 wandb/
 .wandb/
 
+# Documentation
+docs/
+
+# Local shell / runner scripts
+rush.sh
+
 # Cache / testing
 .cache/
 .pytest_cache/

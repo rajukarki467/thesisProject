@@ -1,0 +1,19 @@
+STEP 04: PARTITION VALIDATION AND NON-IID STATISTICAL ANALYSIS
+=================================================================
+
+Dataset: MIT-BIH Arrhythmia Database
+Number of clients: 8
+Alpha values: 0.1, 0.5, 1.0
+AAMI classes: N, SVEB, VEB, F, Q
+
+HETEROGENEITY RESULTS
+-----------------------------------------------------------------
+    method  alpha  mean_pairwise_jsd  std_pairwise_jsd  mean_normalized_entropy  std_normalized_entropy  client_size_cv  mean_client_samples
+pantomkins    0.1           0.095143          0.083228                 0.247626                0.202065        0.718279             8083.875
+pantomkins    0.5           0.052454          0.040405                 0.226507                0.158477        0.639410             8083.875
+pantomkins    1.0           0.022868          0.022281                 0.202336                0.057563        0.321123             8083.875
+  standard    0.1           0.095251          0.083214                 0.250331                0.200477        0.719916             8119.375
+  standard    0.5           0.052329          0.040258                 0.229094                0.157552        0.640518             8119.375
+  standard    1.0           0.022993          0.021509                 0.206679                0.056863        0.321873             8119.375
+
+Note: Integrity checks must be reviewed separately. A statistical summary alone does not establish partition completeness or absence of leakage.

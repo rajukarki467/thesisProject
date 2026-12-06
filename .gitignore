@@ -71,7 +71,6 @@ data/partitions_variants/*
 checkpoints/
 
 # Experiment outputs, runs, archives & logs
-results/
 runs/
 old_results/
 _archive/

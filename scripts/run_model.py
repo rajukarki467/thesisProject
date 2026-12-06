@@ -1,5 +1,3 @@
-"""Sequential batch runner to train federated models inside a shared `runs/<RUN_ID>/`."""
-
 import argparse
 import os
 import subprocess
